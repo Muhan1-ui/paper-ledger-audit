@@ -3,6 +3,7 @@
 import gzip
 import json
 import os
+import time
 from concurrent.futures import Future
 from threading import Lock, Semaphore
 from urllib.error import HTTPError, URLError
@@ -63,13 +64,19 @@ class SingleFlightCache:
 
 
 class PublicRequestCoordinator:
-    """Deduplicate public URLs and cap in-flight requests for each provider domain."""
+    """Deduplicate public URLs, cap in-flight requests, and pace requests for each provider domain."""
 
-    def __init__(self, domain_limits):
+    def __init__(self, domain_limits, min_intervals=None):
         self._cache = SingleFlightCache()
         self._domain_limits = dict(domain_limits)
+        self._min_intervals = {}
+        for domain, interval in dict(min_intervals or {}).items():
+            if isinstance(interval, bool) or not isinstance(interval, (int, float)) or not interval >= 0:
+                raise ValueError("domain minimum request interval must be a non-negative number of seconds")
+            self._min_intervals[domain] = float(interval)
         self._lock = Lock()
         self._semaphores = {}
+        self._last_request_at = {}
 
     def _semaphore_for(self, url):
         domain = urlparse(url).hostname or ""
@@ -79,10 +86,25 @@ class PublicRequestCoordinator:
         with self._lock:
             return self._semaphores.setdefault(domain, Semaphore(limit))
 
+    def _pace(self, domain):
+        """Reserve the next request slot for a paced domain and wait for it."""
+        interval = self._min_intervals.get(domain)
+        if not interval:
+            return
+        with self._lock:
+            now = time.monotonic()
+            previous = self._last_request_at.get(domain)
+            scheduled = now if previous is None else max(now, previous + interval)
+            self._last_request_at[domain] = scheduled
+        wait = scheduled - now
+        if wait > 0:
+            time.sleep(wait)
+
     def get_or_load(self, url, loader):
         def limited_loader():
             semaphore = self._semaphore_for(url)
             with semaphore:
+                self._pace(urlparse(url).hostname or "")
                 return loader()
 
         return self._cache.get_or_load(url, limited_loader)
@@ -94,13 +116,13 @@ _PUBLIC_REQUESTS = PublicRequestCoordinator({
     "understat.com": 2,
     "www.oddsportal.com": 1,
     "backend.oddsportal.com": 1,
-    "www.433.cool": 2,
+    "www.433.cool": 1,
     "www.sofascore.com": 1,
     "www.thesportsdb.com": 2,
     "xgscore.io": 2,
     "api.open-meteo.com": 2,
     "*": 4,
-})
+}, min_intervals={"www.433.cool": 0.2})
 
 
 def coordinated_public_request(url, loader):

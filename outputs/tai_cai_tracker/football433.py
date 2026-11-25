@@ -4,9 +4,11 @@ import hashlib
 import json
 import os
 import re
+import time
 from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
 from html import unescape
+from urllib.error import URLError
 from urllib.parse import urlencode
 from urllib.request import ProxyHandler, Request, build_opener
 
@@ -132,12 +134,31 @@ def parse_match_detail(page_html):
     }
 
 
+HTTP_GET_ATTEMPTS = 3
+HTTP_GET_RETRY_DELAYS = (0.5, 1.0)
+
+
 def _http_get(url):
     def load():
-        request = Request(url, headers={"Accept": "text/html", "User-Agent": "Mozilla/5.0"})
-        opener = build_opener(ProxyHandler(proxy_mapping(os.environ)))
-        with opener.open(request, timeout=20) as response:
-            return response.read().decode("utf-8")
+        last_error = None
+        for attempt_index in range(HTTP_GET_ATTEMPTS):
+            if attempt_index:
+                time.sleep(HTTP_GET_RETRY_DELAYS[attempt_index - 1])
+            try:
+                request = Request(url, headers={"Accept": "text/html", "User-Agent": "Mozilla/5.0"})
+                opener = build_opener(ProxyHandler(proxy_mapping(os.environ)))
+                with opener.open(request, timeout=20) as response:
+                    body = response.read()
+            except (URLError, OSError, TimeoutError) as error:
+                last_error = error
+                continue
+            if not body:
+                last_error = None
+                continue
+            return body.decode("utf-8")
+        if last_error is not None:
+            raise last_error
+        raise ValueError("433 detail page returned an empty response (likely rate limiting)")
 
     return coordinated_public_request(url, load)
 
@@ -267,15 +288,30 @@ def _collect_match_list_page(page_index, search_date=None):
     return data[2]
 
 
+def _collect_match_list_pages(event_day, max_pages):
+    """Read bounded 433 list pages, stopping at a repeated non-empty page.
+
+    GetOddsSimple has been observed to ignore pageindex and return the same rows
+    for every page, so a page identical to the previous one ends the scan.
+    """
+    rows = []
+    previous_page = None
+    for page_index in range(1, max_pages + 1):
+        page_rows = _collect_match_list_page(page_index, event_day)
+        if page_rows and page_rows == previous_page:
+            break
+        rows.extend(page_rows)
+        previous_page = page_rows
+    return rows
+
+
 def discover_433_detail_url(home_team, away_team, kickoff_at, max_pages=3):
     """Resolve one 433 detail URL after a bounded, strict public list search."""
     if type(max_pages) is not int or not 1 <= max_pages <= MAX_LIST_PAGES:
         raise ValueError(f"433 max_pages must be an integer from 1 through {MAX_LIST_PAGES}")
     last_error = None
     for search_date in _433_event_days(kickoff_at):
-        matches = []
-        for page_index in range(1, max_pages + 1):
-            matches.extend(_collect_match_list_page(page_index, search_date))
+        matches = _collect_match_list_pages(search_date, max_pages)
         try:
             return find_match_detail_url(matches, home_team, away_team, kickoff_at)
         except ValueError as error:
@@ -306,9 +342,7 @@ def discover_433_detail_urls(fixtures, max_pages=3):
             break
         next_unresolved = []
         for event_day, day_fixtures in fixtures_by_day.items():
-            matches = []
-            for page_index in range(1, max_pages + 1):
-                matches.extend(_collect_match_list_page(page_index, event_day))
+            matches = _collect_match_list_pages(event_day, max_pages)
             for fixture in day_fixtures:
                 match_id = str(fixture["match_id"])
                 try:

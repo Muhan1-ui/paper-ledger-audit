@@ -365,6 +365,89 @@ class Football433Tests(unittest.TestCase):
             [(1, "2026-08-27"), (2, "2026-08-27"), (3, "2026-08-27"), (4, "2026-08-27")],
         )
 
+    def _detail_opener(self, bodies):
+        response = MagicMock()
+        response.read.side_effect = list(bodies)
+        opener = MagicMock()
+        opener.open.return_value.__enter__.return_value = response
+        return opener
+
+    def test_detail_request_retries_an_empty_body_and_returns_the_next_content(self):
+        from outputs.tai_cai_tracker.football433 import _http_get
+
+        opener = self._detail_opener([b"", b"<html>detail</html>"])
+        with patch("outputs.tai_cai_tracker.football433.coordinated_public_request", side_effect=lambda _url, load: load()), \
+             patch("outputs.tai_cai_tracker.football433.build_opener", return_value=opener), \
+             patch("outputs.tai_cai_tracker.football433.time.sleep") as sleep:
+            body = _http_get("https://www.433.cool/zqzhishu/data/1.html")
+
+        self.assertEqual(body, "<html>detail</html>")
+        self.assertEqual(opener.open.call_count, 2)
+        sleep.assert_called_once_with(0.5)
+
+    def test_detail_request_reports_rate_limiting_after_three_empty_bodies(self):
+        from outputs.tai_cai_tracker.football433 import _http_get
+
+        opener = self._detail_opener([b"", b"", b""])
+        with patch("outputs.tai_cai_tracker.football433.coordinated_public_request", side_effect=lambda _url, load: load()), \
+             patch("outputs.tai_cai_tracker.football433.build_opener", return_value=opener), \
+             patch("outputs.tai_cai_tracker.football433.time.sleep") as sleep:
+            with self.assertRaises(ValueError) as raised:
+                _http_get("https://www.433.cool/zqzhishu/data/1.html")
+
+        self.assertIn("empty response", str(raised.exception))
+        self.assertIn("rate limiting", str(raised.exception))
+        self.assertEqual(opener.open.call_count, 3)
+        self.assertEqual([call.args for call in sleep.call_args_list], [(0.5,), (1.0,)])
+
+    def test_detail_request_reraises_the_last_network_error_after_three_attempts(self):
+        from urllib.error import URLError
+
+        from outputs.tai_cai_tracker.football433 import _http_get
+
+        opener = MagicMock()
+        opener.open.side_effect = [URLError("first"), TimeoutError("second"), URLError("third")]
+        with patch("outputs.tai_cai_tracker.football433.coordinated_public_request", side_effect=lambda _url, load: load()), \
+             patch("outputs.tai_cai_tracker.football433.build_opener", return_value=opener), \
+             patch("outputs.tai_cai_tracker.football433.time.sleep"):
+            with self.assertRaises(URLError) as raised:
+                _http_get("https://www.433.cool/zqzhishu/data/1.html")
+
+        self.assertEqual(raised.exception.reason, "third")
+        self.assertEqual(opener.open.call_count, 3)
+
+    def test_list_pages_stop_at_a_repeated_page_without_duplicating_rows(self):
+        from outputs.tai_cai_tracker.football433 import _collect_match_list_pages
+
+        rows = [[1331072, 1787769900000], [1331073, 1787773500000]]
+        with patch(
+            "outputs.tai_cai_tracker.football433._collect_match_list_page",
+            side_effect=[list(rows), list(rows), list(rows)],
+        ) as collect_page:
+            result = _collect_match_list_pages("2026-08-27", 8)
+
+        self.assertEqual(result, rows)
+        # Page 2 must be read to detect the repeat; no page after it is fetched.
+        self.assertEqual(
+            [call.args for call in collect_page.call_args_list],
+            [(1, "2026-08-27"), (2, "2026-08-27")],
+        )
+
+    def test_list_pages_concatenate_genuinely_different_pages(self):
+        from outputs.tai_cai_tracker.football433 import _collect_match_list_pages
+
+        first = [[1331072, 1787769900000]]
+        second = [[1331073, 1787773500000]]
+        third = [[1331074, 1787777100000]]
+        with patch(
+            "outputs.tai_cai_tracker.football433._collect_match_list_page",
+            side_effect=[first, second, third],
+        ) as collect_page:
+            result = _collect_match_list_pages("2026-08-27", 3)
+
+        self.assertEqual(result, first + second + third)
+        self.assertEqual(collect_page.call_count, 3)
+
 
 if __name__ == "__main__":
     unittest.main()

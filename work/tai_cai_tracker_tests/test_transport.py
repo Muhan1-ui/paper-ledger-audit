@@ -178,3 +178,35 @@ class TransportTests(unittest.TestCase):
             self.assertEqual([first.result(), second.result()], ["response", "response"])
 
         self.assertEqual(maximum_active, 1)
+
+    def test_request_coordinator_paces_sequential_requests_for_one_domain(self):
+        coordinator = PublicRequestCoordinator(
+            {"source.example.test": 1},
+            min_intervals={"source.example.test": 0.2},
+        )
+        with patch(
+            "outputs.tai_cai_tracker.transport.time.monotonic",
+            side_effect=[100.0, 100.05],
+        ), patch("outputs.tai_cai_tracker.transport.time.sleep") as sleep:
+            first = coordinator.get_or_load("https://source.example.test/one", lambda: "one")
+            self.assertEqual(sleep.call_count, 0)
+            second = coordinator.get_or_load("https://source.example.test/two", lambda: "two")
+
+        self.assertEqual([first, second], ["one", "two"])
+        self.assertEqual(sleep.call_count, 1)
+        self.assertAlmostEqual(sleep.call_args.args[0], 0.15, places=6)
+
+    def test_request_coordinator_rejects_invalid_minimum_intervals(self):
+        for interval in (-0.1, "0.2", None, True):
+            with self.subTest(interval=interval):
+                with self.assertRaises(ValueError):
+                    PublicRequestCoordinator(
+                        {"source.example.test": 1},
+                        min_intervals={"source.example.test": interval},
+                    )
+
+    def test_public_requests_serialize_and_pace_only_the_433_domain(self):
+        from outputs.tai_cai_tracker.transport import _PUBLIC_REQUESTS
+
+        self.assertEqual(_PUBLIC_REQUESTS._domain_limits["www.433.cool"], 1)
+        self.assertEqual(_PUBLIC_REQUESTS._min_intervals, {"www.433.cool": 0.2})
