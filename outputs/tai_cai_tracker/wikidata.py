@@ -10,6 +10,7 @@ import json
 import re
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 from threading import Lock
 from urllib.error import HTTPError
 from urllib.parse import urlencode
@@ -46,6 +47,11 @@ _GENERIC_CHINESE_FOOTBALL_SUFFIXES = (
 )
 _REQUEST_INTERVAL_LOCK = Lock()
 _last_request_started_at = None
+
+# Append-only cache of successful resolutions. Network failures are never
+# cached so a recovered network can retry the same name.
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+CACHE_PATH = PROJECT_ROOT / "work" / "team_identity_cache.jsonl"
 
 
 class _WikidataLookupError(Exception):
@@ -96,6 +102,49 @@ def _normalized_names(values):
             if normalized:
                 names.append((value, normalized))
     return names
+
+
+def _cache_query_key(official_team):
+    """Cache key: the same unified comparison key used for name matching."""
+    return _normalize_team_name(official_team)
+
+
+def _load_cached_result(query_key):
+    """Return the newest cached resolved result for query_key, or None.
+
+    The cache is best-effort: a missing file, a corrupt line, or a malformed
+    JSON object is skipped so it can never break the main resolution path."""
+    try:
+        lines = CACHE_PATH.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    result = None
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(entry, dict) or entry.get("query") != query_key:
+            continue
+        cached = entry.get("result")
+        if isinstance(cached, dict) and cached.get("status") == "resolved":
+            result = cached
+    return result
+
+
+def _append_cached_result(query_key, result, captured_at):
+    """Append one resolved result. Never rewrites existing lines; write failure
+    is swallowed so caching stays non-fatal."""
+    entry = {"query": query_key, "captured_at": captured_at, "result": result}
+    try:
+        CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with CACHE_PATH.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
 
 
 def _contains_within(left, right, limit):
@@ -371,6 +420,9 @@ def resolve_team_identity(official_team, fetch_json=None, captured_at=None):
     if not isinstance(official_team, str) or not official_team.strip():
         raise ValueError("Wikidata identity requires an official team name")
     official_team = official_team.strip()
+    # The cache wraps the real network fetch only. An injected fetch_json (used
+    # by callers/tests to supply their own source) bypasses it untouched.
+    use_cache = fetch_json is None
     fetch_json = _http_get_json if fetch_json is None else fetch_json
     if captured_at is None:
         captured_at = datetime.now(timezone.utc).astimezone().isoformat()
@@ -381,14 +433,23 @@ def resolve_team_identity(official_team, fetch_json=None, captured_at=None):
     if captured.tzinfo is None:
         raise ValueError("Wikidata identity captured_at must include a timezone")
 
+    query_key = _cache_query_key(official_team)
+    if use_cache:
+        cached = _load_cached_result(query_key)
+        if cached is not None:
+            return cached
+
     try:
-        return _resolve(official_team, fetch_json, captured)
+        result = _resolve(official_team, fetch_json, captured)
     except _WikidataLookupError as error:
         return {
             "status": "unresolved",
             "reason": error.reason,
             "search_url": error.url,
         }
+    if use_cache and isinstance(result, dict) and result.get("status") == "resolved":
+        _append_cached_result(query_key, result, captured.isoformat())
+    return result
 
 
 def _resolve(official_team, fetch_json, captured):

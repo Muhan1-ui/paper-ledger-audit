@@ -79,6 +79,26 @@ CJK_PATTERN = re.compile(
 
 MAX_WIKIDATA_CANDIDATES = 5
 
+# Club-name prefixes that FotMob usually drops from its index. Names starting
+# with one of these are tried last; within a tier shorter names go first.
+CLUB_PREFIX_TOKENS = frozenset({
+    "fc", "fk", "ac", "as", "sc", "cf", "club", "royale",
+    "r.s.c.", "a.c.", "s.c.",
+})
+
+
+def _has_club_prefix(name):
+    tokens = name.split()
+    return bool(tokens) and tokens[0].casefold() in CLUB_PREFIX_TOKENS
+
+
+def _sort_english_candidates(names):
+    """Order candidates for trying: no club prefix first, then shorter first.
+
+    Stable, so equal-priority names keep their original order. No candidate is
+    dropped; only the try order changes."""
+    return sorted(names, key=lambda name: (_has_club_prefix(name), len(name)))
+
 # Minimal traditional/variant -> simplified map for team-name lookup only. It
 # never rewrites the official name kept in the ledger.
 _TRADITIONAL_TO_SIMPLIFIED = str.maketrans({
@@ -444,7 +464,7 @@ def _resolve_names(names, counter):
         deterministic = wd["candidates"]
         if deterministic:
             adopted = None
-            for candidate in deterministic:
+            for candidate in _sort_english_candidates(deterministic):
                 result, _reason = _try_candidate(candidate)
                 if result is not None:
                     adopted = result
