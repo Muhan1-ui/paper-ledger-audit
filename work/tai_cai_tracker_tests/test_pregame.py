@@ -917,18 +917,26 @@ class PregameBundleTests(unittest.TestCase):
         with patch("outputs.tai_cai_tracker.pregame.collect_fixed_bonus", return_value=official), \
              patch("outputs.tai_cai_tracker.pregame.collect_schedule", return_value={"matches": [match]}), \
              patch("outputs.tai_cai_tracker.pregame.collect_433", return_value=oddsportal), \
-             patch("outputs.tai_cai_tracker.pregame.collect_match_xg_evidence", side_effect=AssertionError("FotMob should not run")), \
+             patch("outputs.tai_cai_tracker.pregame.collect_match_xg_evidence", side_effect=ValueError("no FotMob sample")), \
+             patch("outputs.tai_cai_tracker.pregame.collect_understat_xg", side_effect=ValueError("Understat fallback does not cover competition: Test League")), \
              patch("outputs.tai_cai_tracker.pregame.resolve_context_event", return_value={"status": "adopted", "event_url": "https://context.example.test/events/1"}), \
              patch("outputs.tai_cai_tracker.pregame.collect_pregame_context", return_value=context):
             bundle = collect_pregame_bundle(20990101001, "https://odds.example.test/matches/20990101001", "https://stats.example.test/home", "https://stats.example.test/away")
 
         self.assertEqual(bundle["context_resolution"]["status"], "adopted")
         self.assertEqual(bundle["pregame_context"]["lineup"]["status"], "confirmed")
-        self.assertEqual(bundle["prediction_input_template"]["pregame_context"]["split_xg"]["status"], "available")
-        self.assertEqual(bundle["evidence"]["xg"]["provider"], "SofaScore")
+        self.assertEqual(bundle["pregame_context"]["split_xg"]["status"], "available")
+        self.assertNotIn(
+            "SofaScore",
+            [item["provider"] for item in bundle["xg_source_cascade"]],
+        )
+        self.assertEqual(bundle["evidence"]["xg"], {
+            "status": "unavailable",
+            "reason": "all_free_xg_sources_unavailable",
+        })
         self.assertEqual(bundle["quality_gate"], {
-            "status": "observation_only",
-            "reasons": ["xg_publication_time_unavailable"],
+            "status": "blocked",
+            "reasons": ["xg_evidence_unavailable"],
         })
 
     def test_force_oddsportal_1x2_url_reuses_event_fragment(self):

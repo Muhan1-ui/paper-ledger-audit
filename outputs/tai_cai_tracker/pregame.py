@@ -1091,24 +1091,10 @@ def collect_pregame_bundle(
             "source_url": xgscore_url,
         })
 
-    try:
-        sofa_xg = sofascore_split_xg_evidence(
-            pregame_context.get("split_xg"),
-            model_weight=model_weight,
-        )
-    except (TypeError, ValueError, KeyError) as error:
-        split_xg = pregame_context.get("split_xg")
-        split_xg = split_xg if isinstance(split_xg, dict) else {}
-        unavailable.append({
-            "provider": "SofaScore",
-            "reason": "context_split_xg_unavailable",
-            "error": f"{type(error).__name__}: {str(error)[:200]}",
-            "split_xg_status": split_xg.get("status"),
-            "split_xg_reason": split_xg.get("reason") or split_xg.get("detail"),
-        })
-    else:
-        add_candidate("SofaScore", sofa_xg)
-
+    # SofaScore split-xG stays retired from the automatic cascade: its event
+    # resolution never succeeded (35/35 context_split_xg_unavailable) and every
+    # attempt wasted ~20s per match. sofascore_split_xg_evidence() is kept for
+    # manual callers but is no longer wired into this automatic path.
     if isinstance(understat_xg, dict):
         if understat_xg.get("status") == "unavailable":
             unavailable.append({

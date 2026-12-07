@@ -69,13 +69,28 @@ class PregameXgDiagnosticsTests(unittest.TestCase):
         self.assertEqual(entry["reason"], "understat_collection_unavailable")
         self.assertTrue(entry["error"].startswith("ValueError: understat exploded"), entry["error"])
 
-    def test_sofascore_failure_carries_raw_split_xg_state(self):
+    def test_sofascore_retired_from_cascade_and_split_xg_preserved_for_review(self):
         context = {
             "event": {"status": "matched", "provider": "SofaScore", "source_url": "https://www.sofascore.com/event/1"},
-            "split_xg": {"status": "unavailable", "reason": "venue_or_team_statistics_unavailable"},
+            "split_xg": {
+                "status": "available",
+                "source_url": "https://www.sofascore.com/api/v1/event/1/statistics",
+                "captured_at": "2099-01-01T10:02:00+08:00",
+                "competition": "Test League",
+                "season": "2098/99",
+                "home_sample_matches": 8,
+                "away_sample_matches": 7,
+                "home_attack_xg": "12.8",
+                "home_defense_xga": "8.0",
+                "away_attack_xg": "9.1",
+                "away_defense_xga": "10.5",
+                "home_xg": "1.55",
+                "away_xg": "1.15",
+                "formula": "home_away_split: test",
+            },
             "weather": {"status": "unavailable", "reason": "venue_coordinates_unavailable"},
             "lineup": {"status": "unavailable", "reason": "complete_lineup_unavailable"},
-            "risk_summary": {"confidence_ceiling": "medium", "split_xg_status": "unavailable", "lineup_status": "unavailable"},
+            "risk_summary": {"confidence_ceiling": "medium", "split_xg_status": "available", "lineup_status": "unavailable"},
         }
 
         with patch("outputs.tai_cai_tracker.pregame.collect_fixed_bonus", return_value=OFFICIAL), \
@@ -90,9 +105,13 @@ class PregameXgDiagnosticsTests(unittest.TestCase):
                 schedule_match=MATCH,
             )
 
-        entry = _cascade_entry(bundle["xg_source_cascade"], "SofaScore", "context_split_xg_unavailable")
-        self.assertEqual(entry["split_xg_status"], "unavailable")
-        self.assertEqual(entry["split_xg_reason"], "venue_or_team_statistics_unavailable")
+        # SofaScore is retired from the automatic cascade, so a usable split_xg
+        # never becomes a SofaScore xG candidate; it is only kept as context.
+        self.assertNotIn(
+            "SofaScore",
+            [item["provider"] for item in bundle["xg_source_cascade"]],
+        )
+        self.assertEqual(bundle["pregame_context"]["split_xg"], context["split_xg"])
 
 
 if __name__ == "__main__":
