@@ -1219,8 +1219,11 @@ class CliWorkflowTests(unittest.TestCase):
             "official_source_url": "https://official.example.test/matches/20990101003",
         }
         baseline_bundle = _review_ready_bundle(match)
+        # Two gate reasons skip the exact-match shortcut and exercise the
+        # general fallback that must also freeze the official baseline.
         baseline_bundle["quality_gate"] = {
-            "status": "blocked", "reasons": ["xg_evidence_unavailable"],
+            "status": "blocked",
+            "reasons": ["xg_evidence_unavailable", "starting_lineups_unconfirmed"],
         }
         baseline_bundle["prediction_input_template"].pop("xg_inputs")
         now = tracker_cli.datetime.fromisoformat("2099-01-01T12:00:00+08:00")
@@ -1251,6 +1254,13 @@ class CliWorkflowTests(unittest.TestCase):
         self.assertEqual(
             set(records[2]["markets"]), set(ALL_MARKET_OPTIONS),
         )
+        self.assertEqual(
+            {entry["status"] for entry in records[2]["markets"].values()},
+            {"frozen"},
+        )
+        snapshot_text = str(records[2])
+        self.assertNotIn("enhanced", snapshot_text)
+        self.assertNotIn("xg_derived", snapshot_text)
 
     def test_schedule_driven_freeze_command_forwards_window_worker_and_sales_policy_options(self):
         with patch("outputs.tai_cai_tracker.cli.schedule_driven_freeze", return_value={"frozen_count": 0}) as freeze, \

@@ -1527,6 +1527,15 @@ def _automatic_freeze_stage(
             except (KeyError, TypeError, ValueError):
                 pass
         try:
+            baseline = _automatic_market_baseline_stage(
+                match, bundle, gate, freeze_official_markets=True,
+            )
+            baseline["summary"]["collection_diagnostics"] = diagnostics
+            return baseline
+        except (KeyError, TypeError, ValueError):
+            pass
+        # 官方五玩法不全时退回只冻 SPF，不能把原本能冻的场次变成 blocked
+        try:
             baseline = _automatic_market_baseline_stage(match, bundle, gate)
             baseline["summary"]["collection_diagnostics"] = diagnostics
             return baseline
