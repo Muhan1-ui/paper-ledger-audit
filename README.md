@@ -59,3 +59,10 @@ python -m unittest discover -s work/tai_cai_tracker_tests -p "test_*.py"
 ```
 
 参见[架构说明](docs/architecture.md)和[项目规则](AGENTS.md)。
+
+## 本机 Python 与免弹窗
+
+- 本机 `D:\python` 只有 python.exe，没有 pythonw.exe
+- pythonw.exe 调它会弹模态框并 exit 103
+- 免弹窗任务走 `AppData\Local\TaiCaiTracker\run-eval-report.vbs`
+- schtasks 在 git-bash 里必须写单斜杠 `/Create`

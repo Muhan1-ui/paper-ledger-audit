@@ -1067,7 +1067,9 @@ Public collectors coordinate concurrent requests inside one CLI process. An
 identical URL requested at the same time is fetched once and its exact response
 is shared with waiting collectors. Requests to different URLs remain parallel,
 but each provider has a bounded in-flight limit: Sporttery and FotMob use four,
-Understat, Open-Meteo, and 433 use two, and SofaScore uses one. This
+Understat and Open-Meteo use two, and 433 plus SofaScore use one. Paced domains
+additionally enforce a minimum gap between real request attempts; 433 waits
+200ms between attempts, retries included. This
 keeps a batch from flooding a rate-sensitive source while allowing independent
 sources to run together.
 

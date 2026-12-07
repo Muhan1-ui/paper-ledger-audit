@@ -205,6 +205,27 @@ class TransportTests(unittest.TestCase):
                         min_intervals={"source.example.test": interval},
                     )
 
+    def test_recorded_attempt_time_spaces_the_next_request_from_the_last_attempt(self):
+        from outputs.tai_cai_tracker.transport import record_public_request_time
+
+        coordinator = PublicRequestCoordinator(
+            {"source.example.test": 1},
+            min_intervals={"source.example.test": 0.2},
+        )
+        clock = [100.0]
+        with patch(
+            "outputs.tai_cai_tracker.transport.time.monotonic",
+            side_effect=lambda: clock[0],
+        ), patch("outputs.tai_cai_tracker.transport.time.sleep") as sleep:
+            coordinator.get_or_load("https://source.example.test/one", lambda: "one")
+            # A retry burst inside one loader finished 1.5s after the slot was taken.
+            clock[0] = 101.5
+            coordinator.record_request_time("https://source.example.test/one")
+            coordinator.get_or_load("https://source.example.test/two", lambda: "two")
+
+        self.assertEqual(sleep.call_count, 1)
+        self.assertAlmostEqual(sleep.call_args.args[0], 0.2, places=6)
+
     def test_public_requests_serialize_and_pace_only_the_433_domain(self):
         from outputs.tai_cai_tracker.transport import _PUBLIC_REQUESTS
 

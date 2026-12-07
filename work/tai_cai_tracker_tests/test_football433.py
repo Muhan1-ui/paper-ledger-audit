@@ -400,21 +400,76 @@ class Football433Tests(unittest.TestCase):
         self.assertEqual(opener.open.call_count, 3)
         self.assertEqual([call.args for call in sleep.call_args_list], [(0.5,), (1.0,)])
 
-    def test_detail_request_reraises_the_last_network_error_after_three_attempts(self):
+    def test_detail_request_reraises_the_last_network_error_after_two_attempts(self):
         from urllib.error import URLError
 
         from outputs.tai_cai_tracker.football433 import _http_get
 
         opener = MagicMock()
-        opener.open.side_effect = [URLError("first"), TimeoutError("second"), URLError("third")]
+        opener.open.side_effect = [URLError("first"), URLError("second"), URLError("third")]
         with patch("outputs.tai_cai_tracker.football433.coordinated_public_request", side_effect=lambda _url, load: load()), \
              patch("outputs.tai_cai_tracker.football433.build_opener", return_value=opener), \
-             patch("outputs.tai_cai_tracker.football433.time.sleep"):
+             patch("outputs.tai_cai_tracker.football433.time.sleep") as sleep:
             with self.assertRaises(URLError) as raised:
                 _http_get("https://www.433.cool/zqzhishu/data/1.html")
 
-        self.assertEqual(raised.exception.reason, "third")
+        self.assertEqual(raised.exception.reason, "second")
+        self.assertEqual(opener.open.call_count, 2)
+        self.assertEqual([call.args for call in sleep.call_args_list], [(0.5,)])
+
+    def test_detail_request_timeout_is_attempted_only_twice(self):
+        from outputs.tai_cai_tracker.football433 import _http_get
+
+        opener = MagicMock()
+        opener.open.side_effect = [TimeoutError("first"), TimeoutError("second"), TimeoutError("third")]
+        with patch("outputs.tai_cai_tracker.football433.coordinated_public_request", side_effect=lambda _url, load: load()), \
+             patch("outputs.tai_cai_tracker.football433.build_opener", return_value=opener), \
+             patch("outputs.tai_cai_tracker.football433.time.sleep") as sleep:
+            with self.assertRaises(TimeoutError) as raised:
+                _http_get("https://www.433.cool/zqzhishu/data/1.html")
+
+        self.assertEqual(str(raised.exception), "second")
+        self.assertEqual(opener.open.call_count, 2)
+        self.assertEqual([call.args for call in sleep.call_args_list], [(0.5,)])
+
+    def test_detail_request_does_not_retry_http_errors(self):
+        from urllib.error import HTTPError
+
+        from outputs.tai_cai_tracker.football433 import _http_get
+
+        url = "https://www.433.cool/zqzhishu/data/1.html"
+        for status in (403, 429, 404):
+            with self.subTest(status=status):
+                opener = MagicMock()
+                opener.open.side_effect = [
+                    HTTPError(url, status, "blocked", {}, None),
+                    HTTPError(url, status, "blocked", {}, None),
+                    HTTPError(url, status, "blocked", {}, None),
+                ]
+                with patch("outputs.tai_cai_tracker.football433.coordinated_public_request", side_effect=lambda _url, load: load()), \
+                     patch("outputs.tai_cai_tracker.football433.build_opener", return_value=opener), \
+                     patch("outputs.tai_cai_tracker.football433.time.sleep") as sleep:
+                    with self.assertRaises(HTTPError) as raised:
+                        _http_get(url)
+
+                self.assertEqual(raised.exception.code, status)
+                self.assertEqual(opener.open.call_count, 1)
+                sleep.assert_not_called()
+
+    def test_detail_request_records_pacing_time_after_every_attempt(self):
+        from outputs.tai_cai_tracker.football433 import _http_get
+
+        url = "https://www.433.cool/zqzhishu/data/1.html"
+        opener = self._detail_opener([b"", b"", b"<html>detail</html>"])
+        with patch("outputs.tai_cai_tracker.football433.coordinated_public_request", side_effect=lambda _url, load: load()), \
+             patch("outputs.tai_cai_tracker.football433.build_opener", return_value=opener), \
+             patch("outputs.tai_cai_tracker.football433.record_public_request_time") as record, \
+             patch("outputs.tai_cai_tracker.football433.time.sleep"):
+            body = _http_get(url)
+
+        self.assertEqual(body, "<html>detail</html>")
         self.assertEqual(opener.open.call_count, 3)
+        self.assertEqual([call.args for call in record.call_args_list], [(url,), (url,), (url,)])
 
     def test_list_pages_stop_at_a_repeated_page_without_duplicating_rows(self):
         from outputs.tai_cai_tracker.football433 import _collect_match_list_pages
@@ -427,11 +482,47 @@ class Football433Tests(unittest.TestCase):
             result = _collect_match_list_pages("2026-08-27", 8)
 
         self.assertEqual(result, rows)
-        # Page 2 must be read to detect the repeat; no page after it is fetched.
+        # Two consecutive repeats confirm the source is not paginating: pages 1-3
+        # are read and no page after the third is fetched.
         self.assertEqual(
             [call.args for call in collect_page.call_args_list],
-            [(1, "2026-08-27"), (2, "2026-08-27")],
+            [(1, "2026-08-27"), (2, "2026-08-27"), (3, "2026-08-27")],
         )
+
+    def test_list_request_records_its_request_time_for_pacing(self):
+        from outputs.tai_cai_tracker import football433 as f433
+
+        response = MagicMock()
+        response.read.return_value = b'[1,0,0,0,0,[0,0,[[1331072,1787769900000]]]]'
+        opener = MagicMock()
+        opener.open.return_value.__enter__.return_value = response
+
+        with patch.object(f433, "coordinated_public_request", side_effect=lambda _url, load: load()), \
+             patch.object(f433, "build_opener", return_value=opener), \
+             patch.object(f433, "record_public_request_time") as record:
+            rows = f433._collect_match_list_page(1, "2026-08-27")
+
+        self.assertEqual(rows, [[1331072, 1787769900000]])
+        self.assertEqual(record.call_count, 1)
+        self.assertIn("pageindex=1", record.call_args.args[0])
+
+    def test_detail_request_reports_the_last_transport_error_not_rate_limiting(self):
+        from outputs.tai_cai_tracker.football433 import _http_get
+
+        empty = MagicMock()
+        empty.read.return_value = b""
+        empty_cm = MagicMock()
+        empty_cm.__enter__ = lambda _self: empty
+        empty_cm.__exit__ = lambda *_args: False
+        opener = MagicMock()
+        opener.open.side_effect = [empty_cm, empty_cm, TimeoutError("read timed out")]
+        with patch("outputs.tai_cai_tracker.football433.coordinated_public_request", side_effect=lambda _url, load: load()), \
+             patch("outputs.tai_cai_tracker.football433.build_opener", return_value=opener), \
+             patch("outputs.tai_cai_tracker.football433.time.sleep"):
+            with self.assertRaises(TimeoutError):
+                _http_get("https://www.433.cool/zqzhishu/data/1.html")
+
+        self.assertEqual(opener.open.call_count, 3)
 
     def test_list_pages_concatenate_genuinely_different_pages(self):
         from outputs.tai_cai_tracker.football433 import _collect_match_list_pages
@@ -446,6 +537,20 @@ class Football433Tests(unittest.TestCase):
             result = _collect_match_list_pages("2026-08-27", 3)
 
         self.assertEqual(result, first + second + third)
+        self.assertEqual(collect_page.call_count, 3)
+
+    def test_list_pages_keep_a_distinct_page_after_one_repeated_page(self):
+        from outputs.tai_cai_tracker.football433 import _collect_match_list_pages
+
+        first = [[1331072, 1787769900000]]
+        third = [[1331074, 1787777100000]]
+        with patch(
+            "outputs.tai_cai_tracker.football433._collect_match_list_page",
+            side_effect=[list(first), list(first), list(third)],
+        ) as collect_page:
+            result = _collect_match_list_pages("2026-08-27", 3)
+
+        self.assertEqual(result, first + third)
         self.assertEqual(collect_page.call_count, 3)
 
 

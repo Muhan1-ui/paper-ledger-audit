@@ -8,11 +8,11 @@ import time
 from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
 from html import unescape
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import ProxyHandler, Request, build_opener
 
-from .transport import coordinated_public_request, proxy_mapping
+from .transport import coordinated_public_request, proxy_mapping, record_public_request_time
 
 
 PROVIDER_NAME = "433足球网"
@@ -135,11 +135,13 @@ def parse_match_detail(page_html):
 
 
 HTTP_GET_ATTEMPTS = 3
+HTTP_GET_NETWORK_ATTEMPTS = 2
 HTTP_GET_RETRY_DELAYS = (0.5, 1.0)
 
 
 def _http_get(url):
     def load():
+        network_failures = 0
         last_error = None
         for attempt_index in range(HTTP_GET_ATTEMPTS):
             if attempt_index:
@@ -149,10 +151,20 @@ def _http_get(url):
                 opener = build_opener(ProxyHandler(proxy_mapping(os.environ)))
                 with opener.open(request, timeout=20) as response:
                     body = response.read()
+            except HTTPError:
+                # 403/429/404 and other HTTP statuses mean the source is unavailable: never retry.
+                raise
             except (URLError, OSError, TimeoutError) as error:
                 last_error = error
+                network_failures += 1
+                if network_failures >= HTTP_GET_NETWORK_ATTEMPTS:
+                    raise
                 continue
+            finally:
+                record_public_request_time(url)
             if not body:
+                # The last attempt returned an empty body, so that reason wins over
+                # an earlier transport failure on a previous attempt.
                 last_error = None
                 continue
             return body.decode("utf-8")
@@ -273,8 +285,11 @@ def _collect_match_list_page(page_index, search_date=None):
             },
         )
         opener = build_opener(ProxyHandler(proxy_mapping(os.environ)))
-        with opener.open(request, timeout=20) as response:
-            return response.read().decode("utf-8")
+        try:
+            with opener.open(request, timeout=20) as response:
+                return response.read().decode("utf-8")
+        finally:
+            record_public_request_time(source_url)
 
     raw = coordinated_public_request(source_url, load)
     response = json.loads(raw)
@@ -289,17 +304,29 @@ def _collect_match_list_page(page_index, search_date=None):
 
 
 def _collect_match_list_pages(event_day, max_pages):
-    """Read bounded 433 list pages, stopping at a repeated non-empty page.
+    """Read bounded 433 list pages, stopping after two consecutive repeated pages.
 
     GetOddsSimple has been observed to ignore pageindex and return the same rows
-    for every page, so a page identical to the previous one ends the scan.
+    for every page. A single repeat is skipped without duplicating rows, but the
+    scan only ends once a non-empty page has repeated twice in a row (A,A,A), so
+    a later distinct page (A,A,B) is still collected.
+
+    Known trade-off: pages are compared as whole rows, so a source that only
+    reorders the same fixtures between pages would not be detected as a repeat
+    and would cost up to max_pages requests. Comparing event ids instead would
+    detect that, but it mixes id types and drops richer rows for the same id.
     """
     rows = []
     previous_page = None
+    consecutive_repeats = 0
     for page_index in range(1, max_pages + 1):
         page_rows = _collect_match_list_page(page_index, event_day)
         if page_rows and page_rows == previous_page:
-            break
+            consecutive_repeats += 1
+            if consecutive_repeats >= 2:
+                break
+            continue
+        consecutive_repeats = 0
         rows.extend(page_rows)
         previous_page = page_rows
     return rows

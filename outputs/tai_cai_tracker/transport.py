@@ -100,6 +100,20 @@ class PublicRequestCoordinator:
         if wait > 0:
             time.sleep(wait)
 
+    def record_request_time(self, url):
+        """Record that a request attempt to a paced domain just finished.
+
+        Retries inside one loader call happen after the paced slot was reserved,
+        so the next request must be spaced from the last attempt, not the first.
+        """
+        domain = urlparse(url).hostname or ""
+        if not self._min_intervals.get(domain):
+            return
+        with self._lock:
+            now = time.monotonic()
+            previous = self._last_request_at.get(domain)
+            self._last_request_at[domain] = now if previous is None else max(previous, now)
+
     def get_or_load(self, url, loader):
         def limited_loader():
             semaphore = self._semaphore_for(url)
@@ -128,6 +142,11 @@ _PUBLIC_REQUESTS = PublicRequestCoordinator({
 def coordinated_public_request(url, loader):
     """Use the process-local public-source cache and provider concurrency limit."""
     return _PUBLIC_REQUESTS.get_or_load(url, loader)
+
+
+def record_public_request_time(url):
+    """Mark the end of one request attempt so domain pacing counts from the last attempt."""
+    _PUBLIC_REQUESTS.record_request_time(url)
 
 
 def _windows_loopback_proxy():
