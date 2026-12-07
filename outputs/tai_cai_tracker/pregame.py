@@ -214,6 +214,9 @@ def build_xg_source_cascade(candidates, selected, unavailable):
         }
         if isinstance(item.get("source_url"), str):
             entry["source_url"] = item["source_url"]
+        for key in ("error", "split_xg_status", "split_xg_reason"):
+            if key in item:
+                entry[key] = item[key]
         cascade.append(entry)
     return cascade
 
@@ -1093,8 +1096,16 @@ def collect_pregame_bundle(
             pregame_context.get("split_xg"),
             model_weight=model_weight,
         )
-    except (TypeError, ValueError, KeyError):
-        unavailable.append({"provider": "SofaScore", "reason": "context_split_xg_unavailable"})
+    except (TypeError, ValueError, KeyError) as error:
+        split_xg = pregame_context.get("split_xg")
+        split_xg = split_xg if isinstance(split_xg, dict) else {}
+        unavailable.append({
+            "provider": "SofaScore",
+            "reason": "context_split_xg_unavailable",
+            "error": f"{type(error).__name__}: {str(error)[:200]}",
+            "split_xg_status": split_xg.get("status"),
+            "split_xg_reason": split_xg.get("reason") or split_xg.get("detail"),
+        })
     else:
         add_candidate("SofaScore", sofa_xg)
 
@@ -1144,11 +1155,12 @@ def collect_pregame_bundle(
                         "reason": "xgscore_response_missing_model_evidence",
                         "source_url": xgscore_url,
                     })
-            except (OSError, ValueError, KeyError, TypeError):
+            except (OSError, ValueError, KeyError, TypeError) as error:
                 unavailable.append({
                     "provider": "xGscore",
                     "reason": "xgscore_collection_unavailable",
                     "source_url": xgscore_url,
+                    "error": f"{type(error).__name__}: {str(error)[:200]}",
                 })
         else:
             unavailable.append({"provider": "xGscore", "reason": "xgscore_url_unavailable"})
@@ -1171,16 +1183,24 @@ def collect_pregame_bundle(
                 fotmob_collected = add_candidate("FotMob", fotmob_candidate)
                 if not fotmob_collected:
                     unavailable.append({"provider": "FotMob", "reason": "fotmob_response_missing_model_evidence"})
-            except (OSError, ValueError, KeyError, TypeError):
-                unavailable.append({"provider": "FotMob", "reason": "fotmob_collection_unavailable"})
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                unavailable.append({
+                    "provider": "FotMob",
+                    "reason": "fotmob_collection_unavailable",
+                    "error": f"{type(error).__name__}: {str(error)[:200]}",
+                })
         else:
             unavailable.append({"provider": "FotMob", "reason": "not_collected_explicit_xgscore_available"})
 
         if not fotmob_collected and not xgscore_collected and understat_xg is None:
             try:
                 add_candidate("Understat", collect_understat_xg(schedule_match))
-            except (OSError, ValueError, KeyError, TypeError):
-                unavailable.append({"provider": "Understat", "reason": "understat_collection_unavailable"})
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                unavailable.append({
+                    "provider": "Understat",
+                    "reason": "understat_collection_unavailable",
+                    "error": f"{type(error).__name__}: {str(error)[:200]}",
+                })
         selected = select_xg_candidate(candidates)
 
     if selected is None:
