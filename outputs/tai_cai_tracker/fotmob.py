@@ -6,10 +6,12 @@ import html
 import json
 import os
 import re
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from decimal import Decimal, localcontext
 from email.utils import parsedate_to_datetime
+from urllib.error import URLError
 from urllib.parse import quote, urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 
@@ -131,6 +133,27 @@ def _http_get(url, referer="https://www.fotmob.com/"):
             return raw.decode("utf-8"), headers
 
     return coordinated_public_request(url, load)
+
+
+_RETRY_DELAYS = (0.5, 1.0)
+_RETRYABLE_NETWORK_ERRORS = (URLError, TimeoutError, ConnectionError, OSError)
+
+
+def _http_get_with_retry(url, referer="https://www.fotmob.com/"):
+    """Fetch a FotMob URL, retrying only transport-level failures a bounded number of times.
+
+    `_http_get` already does a single coordinated request per call, so this wraps
+    it on the outside: at most len(_RETRY_DELAYS) extra attempts, never nested
+    retries. A `FotMobSearchResolutionError` is a resolved identity decision and
+    is never retried.
+    """
+    for attempt, delay in enumerate((*_RETRY_DELAYS, None)):
+        try:
+            return _http_get(url, referer=referer)
+        except _RETRYABLE_NETWORK_ERRORS:
+            if delay is None:
+                raise
+            time.sleep(delay)
 
 
 def _team_slug(name):
@@ -274,7 +297,7 @@ def discover_team_stats_url(team_name, minimum_score=0.90, tie_margin=0.04):
 
     search_name = FOTMOB_SEARCH_ALIASES.get(team_name.strip(), team_name.strip())
     search_url = FOTMOB_SEARCH_URL.format(quote(search_name))
-    response_text, _headers = _http_get(search_url)
+    response_text, _headers = _http_get_with_retry(search_url)
     candidates = parse_team_search_results(json.loads(response_text))
     scored = sorted(
         (

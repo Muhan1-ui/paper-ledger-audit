@@ -126,7 +126,7 @@ class PublicRequestCoordinator:
 
 _PUBLIC_REQUESTS = PublicRequestCoordinator({
     "webapi.sporttery.cn": 4,
-    "www.fotmob.com": 4,
+    "www.fotmob.com": 2,
     "understat.com": 2,
     "www.oddsportal.com": 1,
     "backend.oddsportal.com": 1,
@@ -136,7 +136,7 @@ _PUBLIC_REQUESTS = PublicRequestCoordinator({
     "xgscore.io": 2,
     "api.open-meteo.com": 2,
     "*": 4,
-}, min_intervals={"www.433.cool": 0.2})
+}, min_intervals={"www.433.cool": 0.2, "www.fotmob.com": 0.5})
 
 
 def coordinated_public_request(url, loader):
