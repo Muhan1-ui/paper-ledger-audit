@@ -6,6 +6,7 @@ import json
 import os
 import re
 import sys
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -116,6 +117,13 @@ DEFAULT_HISTORICAL_FOTMOB_ALIAS_CANDIDATE_QUEUE_PATH = (
 )
 DEFAULT_DAILY_FOTMOB_IDENTITY_PROGRESS_PATH = (
     Path(__file__).resolve().parent / "data" / "daily_fotmob_identity_progress.json"
+)
+DEFAULT_COVERAGE_LEDGER_PATH = DEFAULT_DAILY_SLIP_LEDGER_PATH
+DEFAULT_SCHEDULER_LOG_PATH = (
+    Path(__file__).resolve().parents[2] / "work" / "logs" / "scheduler.jsonl"
+)
+DEFAULT_COVERAGE_LOG_PATH = (
+    Path(__file__).resolve().parents[2] / "work" / "logs" / "coverage.jsonl"
 )
 HISTORICAL_WIKIDATA_IDENTITY_STRATEGY_VERSION = 2
 HISTORICAL_WIKIDATA_IDENTITY_ATTEMPT_BUDGET = 3
@@ -4021,6 +4029,280 @@ def daily_freeze_status(ledger_path, scheduler_log_path, date=None):
     }
 
 
+def _read_jsonl_lenient(path):
+    """Read a JSONL file, skipping blank or malformed lines without raising."""
+    records = []
+    file_path = Path(path)
+    if not file_path.exists():
+        return records
+    for line in file_path.read_text(encoding="utf-8-sig").splitlines():
+        if not line.strip():
+            continue
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(record, Mapping):
+            records.append(record)
+    return records
+
+
+def _in_coverage_window(value, start, end):
+    if not isinstance(value, str):
+        return False
+    try:
+        timestamp = datetime.fromisoformat(value)
+    except ValueError:
+        return False
+    return timestamp.tzinfo is not None and start <= timestamp <= end
+
+
+def _coverage_from_ledger(records, start, end):
+    """Return (primary_total, primary_with_xg, full_five_market) for the window."""
+    primary = [
+        record for record in records
+        if record.get("record_type") == "prediction"
+        and record.get("prediction_role") != "comparison"
+        and _in_coverage_window(record.get("captured_at"), start, end)
+    ]
+    primary_with_xg = sum(1 for record in primary if record.get("xg_inputs"))
+    full_five_hashes = set()
+    for record in records:
+        if record.get("record_type") != "all_market_snapshot":
+            continue
+        if not _in_coverage_window(record.get("captured_at"), start, end):
+            continue
+        markets = record.get("markets")
+        if isinstance(markets, Mapping) and _freeze_level(markets) == "five_market":
+            prediction_hash = record.get("prediction_hash")
+            if isinstance(prediction_hash, str):
+                full_five_hashes.add(prediction_hash)
+    full_five = sum(1 for record in primary if record.get("content_hash") in full_five_hashes)
+    return len(primary), primary_with_xg, full_five
+
+
+def _coverage_from_scheduler(records, start, end):
+    """Aggregate prematch item statuses and xG cascade outcomes for the window."""
+    status_counts = Counter()
+    block_reasons = Counter()
+    block_items = 0
+    source_success = Counter()
+    source_failure = Counter()
+    for entry in records:
+        if entry.get("mode") != "prematch":
+            continue
+        if not _in_coverage_window(entry.get("timestamp"), start, end):
+            continue
+        outputs = entry.get("output")
+        if isinstance(outputs, (str, Mapping)):
+            outputs = [outputs]
+        if not isinstance(outputs, list):
+            continue
+        for raw_output in outputs:
+            if isinstance(raw_output, str):
+                try:
+                    result = json.loads(raw_output)
+                except json.JSONDecodeError:
+                    continue
+            else:
+                result = raw_output
+            if not isinstance(result, Mapping):
+                continue
+            items = result.get("items")
+            if not isinstance(items, list):
+                continue
+            for item in items:
+                if not isinstance(item, Mapping):
+                    continue
+                status = item.get("status")
+                if status in {"frozen", "blocked", "observation_only"}:
+                    status_counts[status] += 1
+                if status == "blocked":
+                    block_items += 1
+                    for reason in item.get("reasons") or []:
+                        if isinstance(reason, str):
+                            block_reasons[reason] += 1
+                diagnostics = item.get("collection_diagnostics")
+                cascade = diagnostics.get("xg_source_cascade") if isinstance(diagnostics, Mapping) else None
+                if not isinstance(cascade, list):
+                    continue
+                for source in cascade:
+                    if not isinstance(source, Mapping):
+                        continue
+                    provider = source.get("provider")
+                    if not isinstance(provider, str):
+                        continue
+                    source_status = source.get("status")
+                    if source_status in {"selected", "available_not_selected"}:
+                        source_success[provider] += 1
+                    elif source_status == "unavailable":
+                        source_failure[provider] += 1
+    return status_counts, block_items, block_reasons, source_success, source_failure
+
+
+def _coverage_rate(numerator, denominator):
+    return (numerator / denominator) if denominator else None
+
+
+def coverage_report(
+    days=7,
+    ledger_path=None,
+    scheduler_log_path=None,
+    output_path=None,
+    now=None,
+):
+    """Quantify freeze, xG, and five-market coverage over a rolling window.
+
+    Reads the immutable ledger and the prematch scheduler log, never writes the
+    ledger, and appends one JSON summary line to the coverage log.
+    """
+    if not isinstance(days, int) or isinstance(days, bool) or days <= 0:
+        raise ValueError("days must be a positive integer")
+    now = now or datetime.now(timezone.utc).astimezone()
+    if not isinstance(now, datetime) or now.tzinfo is None:
+        raise ValueError("now must be a timezone-aware datetime")
+    start = now - timedelta(days=days)
+    ledger_path = ledger_path or DEFAULT_COVERAGE_LEDGER_PATH
+    scheduler_log_path = scheduler_log_path or DEFAULT_SCHEDULER_LOG_PATH
+    output_path = output_path or DEFAULT_COVERAGE_LOG_PATH
+
+    primary_total, primary_with_xg, full_five = _coverage_from_ledger(
+        _read_jsonl_lenient(ledger_path), start, now
+    )
+    status_counts, block_items, block_reasons, source_success, source_failure = (
+        _coverage_from_scheduler(_read_jsonl_lenient(scheduler_log_path), start, now)
+    )
+
+    frozen = status_counts.get("frozen", 0)
+    blocked = status_counts.get("blocked", 0)
+    observation = status_counts.get("observation_only", 0)
+    eligible_nonfrozen = blocked + observation
+    freeze_denominator = eligible_nonfrozen + frozen
+
+    sources = {}
+    availability_success = availability_failure = 0
+    for name in sorted(set(source_success) | set(source_failure)):
+        if name == "Understat":
+            continue
+        success = source_success.get(name, 0)
+        failure = source_failure.get(name, 0)
+        sources[name] = {
+            "success": success,
+            "failure": failure,
+            "denominator": success + failure,
+            "rate": _coverage_rate(success, success + failure),
+        }
+        availability_success += success
+        availability_failure += failure
+
+    summary = {
+        "timestamp": now.isoformat(),
+        "window_days": days,
+        "window_start": start.isoformat(),
+        "window_end": now.isoformat(),
+        "freeze": {
+            "numerator": frozen,
+            "denominator": freeze_denominator,
+            "rate": _coverage_rate(frozen, freeze_denominator),
+            "eligible_nonfrozen": eligible_nonfrozen,
+        },
+        "block": {
+            "numerator": blocked,
+            "denominator": freeze_denominator,
+            "rate": _coverage_rate(blocked, freeze_denominator),
+        },
+        "observation": {
+            "numerator": observation,
+            "denominator": freeze_denominator,
+            "rate": _coverage_rate(observation, freeze_denominator),
+        },
+        "block_item_count": block_items,
+        "xg_coverage": {
+            "numerator": primary_with_xg,
+            "denominator": primary_total,
+            "rate": _coverage_rate(primary_with_xg, primary_total),
+        },
+        "five_market_snapshot": {
+            "numerator": full_five,
+            "denominator": primary_total,
+            "rate": _coverage_rate(full_five, primary_total),
+        },
+        "sources": sources,
+        "source_availability_excluding_understat": {
+            "success": availability_success,
+            "failure": availability_failure,
+            "denominator": availability_success + availability_failure,
+            "rate": _coverage_rate(
+                availability_success, availability_success + availability_failure
+            ),
+        },
+        "understat_retired": {
+            "success": source_success.get("Understat", 0),
+            "failure": source_failure.get("Understat", 0),
+            "status": "retired_interface",
+        },
+        "top_block_reasons": [
+            {"reason": reason, "count": count}
+            for reason, count in block_reasons.most_common(5)
+        ],
+    }
+
+    log_path = Path(output_path)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with log_path.open("a", encoding="utf-8") as log_file:
+        log_file.write(json.dumps(summary, ensure_ascii=False, sort_keys=True) + "\n")
+    return summary
+
+
+def format_coverage_report(summary):
+    """Render the machine summary as aligned, denominator-bearing lines."""
+    def as_percent(part):
+        rate = part.get("rate")
+        return "n/a" if rate is None else f"{rate * 100:.1f}%"
+
+    freeze = summary["freeze"]
+    block = summary["block"]
+    observation = summary["observation"]
+    xg = summary["xg_coverage"]
+    five = summary["five_market_snapshot"]
+    lines = [
+        f"覆盖率日报  窗口=近{summary['window_days']}天 "
+        f"({summary['window_start']} → {summary['window_end']})",
+        f"冻结率        {freeze['numerator']}/{freeze['denominator']}  {as_percent(freeze)}"
+        "   (frozen / (eligible+frozen))",
+        f"拦截率        {block['numerator']}/{block['denominator']}  {as_percent(block)}"
+        "   (blocked / (eligible+frozen))",
+        f"仅观察        {observation['numerator']}/{observation['denominator']}  {as_percent(observation)}",
+        f"xG 覆盖率     {xg['numerator']}/{xg['denominator']}  {as_percent(xg)}"
+        "   (带 xg_inputs 的 primary / primary 总数)",
+        f"五玩法快照率  {five['numerator']}/{five['denominator']}  {as_percent(five)}"
+        "   (五市场全 frozen 的 primary / primary 总数)",
+        "各源成功/失败:",
+    ]
+    for name in sorted(summary["sources"]):
+        source = summary["sources"][name]
+        lines.append(
+            f"  {name:<10} {source['success']}/{source['denominator']}  {as_percent(source)}"
+        )
+    understat = summary["understat_retired"]
+    lines.append(
+        f"  {'Understat':<10} [已废接口] 失败 {understat['failure']} 次"
+        "（成功 {0}），不计入源可用性分母".format(understat["success"])
+    )
+    availability = summary["source_availability_excluding_understat"]
+    lines.append(
+        f"  源可用率(不含Understat) {availability['success']}/{availability['denominator']}"
+        f"  {as_percent(availability)}"
+    )
+    lines.append(f"Top5 拦截原因 (共 {summary['block_item_count']} 条拦截):")
+    if summary["top_block_reasons"]:
+        for index, item in enumerate(summary["top_block_reasons"], 1):
+            lines.append(f"  {index}. {item['reason']}  {item['count']} 次")
+    else:
+        lines.append("  (无)")
+    return "\n".join(lines)
+
+
 def xg_inputs_is_league_total(xg):
     evidence = xg.get("xg_inputs", {}).get("evidence", {}) if isinstance(xg, Mapping) else {}
     return evidence.get("scope") == "league_total"
@@ -4814,6 +5096,12 @@ def _build_parser():
         help="local operator-observed sales cutoff policy; not source evidence",
     )
 
+    coverage_report_parser = commands.add_parser(
+        "coverage-report",
+        help="summarize freeze, xG, five-market, and source coverage over a rolling window",
+    )
+    coverage_report_parser.add_argument("--days", type=int, default=7)
+
     fotmob_source_prewarm_parser = commands.add_parser(
         "fotmob-source-prewarm",
         help="cache strictly resolved FotMob team links for upcoming official open matches",
@@ -5300,6 +5588,10 @@ def main(argv=None):
                 ensure_ascii=False,
                 sort_keys=True,
             ))
+        elif arguments.command == "coverage-report":
+            summary = coverage_report(days=arguments.days)
+            print(format_coverage_report(summary))
+            print(json.dumps(summary, default=_json_default, ensure_ascii=False, sort_keys=True))
         elif arguments.command == "fotmob-source-prewarm":
             print(json.dumps(
                 prewarm_fotmob_source_links(
