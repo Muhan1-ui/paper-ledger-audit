@@ -50,8 +50,6 @@ powershell -ExecutionPolicy Bypass -File work/verify-service.ps1
 powershell -ExecutionPolicy Bypass -File work/verify-service.ps1 -Port 8002
 ```
 
-用于简历撰写、面试演示和技术问答的材料见[简历与面试材料](docs/resume-interview.md)。
-
 ## 验证
 
 ```powershell
