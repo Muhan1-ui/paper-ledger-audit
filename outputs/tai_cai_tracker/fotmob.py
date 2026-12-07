@@ -135,7 +135,7 @@ def _http_get(url, referer="https://www.fotmob.com/"):
     return coordinated_public_request(url, load)
 
 
-_RETRY_DELAYS = (0.5, 1.0)
+_RETRY_DELAYS = (1.0, 2.0)
 _RETRYABLE_NETWORK_ERRORS = (URLError, TimeoutError, ConnectionError, OSError)
 
 
@@ -299,6 +299,14 @@ def discover_team_stats_url(team_name, minimum_score=0.90, tie_margin=0.04):
     search_url = FOTMOB_SEARCH_URL.format(quote(search_name))
     response_text, _headers = _http_get_with_retry(search_url)
     candidates = parse_team_search_results(json.loads(response_text))
+    if not candidates:
+        # FotMob search sometimes answers with an empty suggestion list and no
+        # error, silently hiding a team it resolved a moment ago. Re-poll once,
+        # using one plain request (no nested retry) so a search stays at most
+        # two network requests.
+        time.sleep(1.0)
+        response_text, _headers = _http_get(search_url)
+        candidates = parse_team_search_results(json.loads(response_text))
     scored = sorted(
         (
             (
