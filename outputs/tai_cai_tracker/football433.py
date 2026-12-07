@@ -59,6 +59,11 @@ TEAM_ALIASES = {
     frozenset(("布拉迪斯", "斯洛云")),
     frozenset(("帕梅拉斯", "帕尔梅拉斯")),
     frozenset(("基多体大", "奎托")),
+    # 依据：同一开赛时刻唯一行，体彩官名对 433 粤语式译名
+    frozenset(("女王巡游", "昆士柏流浪")),
+    frozenset(("伍尔弗汉普顿", "狼队")),
+    frozenset(("萨巴赫", "沙巴巴库")),
+    frozenset(("兰斯", "威姆斯")),
 }
 
 
@@ -361,7 +366,7 @@ def discover_433_detail_urls(fixtures, max_pages=3):
             try:
                 event_days = _433_event_days(fixture["kickoff_at"])
             except (KeyError, TypeError, ValueError) as error:
-                errors[str(fixture["match_id"])] = str(error)
+                errors[str(fixture["match_id"])] = f"{type(error).__name__}: {str(error)[:120]}"
                 continue
             if attempt_index < len(event_days):
                 fixtures_by_day.setdefault(event_days[attempt_index], []).append(fixture)
@@ -380,7 +385,7 @@ def discover_433_detail_urls(fixtures, max_pages=3):
                         fixture["kickoff_at"],
                     )
                 except (KeyError, TypeError, ValueError) as error:
-                    errors[match_id] = str(error)
+                    errors[match_id] = f"{type(error).__name__}: {str(error)[:120]}"
                     next_unresolved.append(fixture)
                     continue
                 resolved[match_id] = {
