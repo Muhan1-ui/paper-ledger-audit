@@ -1,4 +1,4 @@
-# TaiCaiTracker
+# paper-ledger-audit
 
 面向中国体育彩票足球赛事的纸面数据审计与校准追踪系统。系统保留不可变的赛前记录，校验证据来源和时间，并在赛后复盘结果；不提供购买、资金或投注功能。
 
@@ -49,8 +49,6 @@ python -m outputs.tai_cai_tracker.cli serve-api outputs/tai_cai_tracker/data/pap
 powershell -ExecutionPolicy Bypass -File work/verify-service.ps1
 powershell -ExecutionPolicy Bypass -File work/verify-service.ps1 -Port 8002
 ```
-
-用于简历撰写、面试演示和技术问答的材料见[简历与面试材料](docs/resume-interview.md)。
 
 ## 验证
 
