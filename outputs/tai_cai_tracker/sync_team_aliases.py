@@ -25,6 +25,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import ProxyHandler, Request, build_opener
 
+from . import wikidata
 from .fotmob import FotMobSearchResolutionError, discover_team_stats_url
 
 
@@ -33,6 +34,7 @@ DATA_DIR = PROJECT_ROOT / "outputs" / "tai_cai_tracker" / "data"
 ALIAS_PATH = DATA_DIR / "source_aliases.json"
 REGISTRY_PATH = DATA_DIR / "source_link_registry.json"
 PENDING_PATH = PROJECT_ROOT / "work" / "pending_team_aliases.json"
+CANONICAL_PATH = PROJECT_ROOT / "work" / "team_alias_canonical.jsonl"
 
 SCHEDULE_ENDPOINT = (
     "https://webapi.sporttery.cn/gateway/uniform/fb/getMatchDataPageListV1.qry"
@@ -73,6 +75,43 @@ RETRY_INTERVAL_SECONDS = 2
 CJK_PATTERN = re.compile(
     r"[㐀-䶿一-鿿豈-﫿\U00020000-\U0002fa1f]"
 )
+
+
+MAX_WIKIDATA_CANDIDATES = 5
+
+# Minimal traditional/variant -> simplified map for team-name lookup only. It
+# never rewrites the official name kept in the ledger.
+_TRADITIONAL_TO_SIMPLIFIED = str.maketrans({
+    "爾": "尔", "漢": "汉", "頓": "顿", "會": "会", "隊": "队",
+    "聯": "联", "團": "团", "競": "竞", "維": "维", "薩": "萨",
+    "羅": "罗", "馬": "马", "蘭": "兰", "貝": "贝", "聖": "圣",
+    "亞": "亚", "歐": "欧", "華": "华", "納": "纳", "圖": "图",
+    "庫": "库", "門": "门", "賽": "赛", "場": "场", "體": "体",
+    "級": "级", "開": "开", "發": "发", "倫": "伦", "佈": "布",
+    "烏": "乌", "紐": "纽", "萊": "莱", "賈": "贾", "費": "费",
+    "鐵": "铁", "錫": "锡", "賓": "宾", "騰": "腾", "魯": "鲁",
+    "齊": "齐", "龐": "庞", "鶴": "鹤", "麥": "麦", "島": "岛",
+    "嶺": "岭", "陽": "阳", "岡": "冈", "廣": "广", "東": "东",
+    "寧": "宁",
+})
+_LOOKUP_SUFFIXES = ("足球俱乐部", "足球會", "足球会", "足球隊", "足球队", "fc")
+
+
+def _compact_lookup_name(value):
+    if not isinstance(value, str):
+        return ""
+    return re.sub(r"\s+", "", value)
+
+
+def _normalize_zh_for_lookup(name):
+    """Simplify/variant-fold and trim generic suffixes before a Wikidata query."""
+    if not isinstance(name, str):
+        return ""
+    text = _compact_lookup_name(name.translate(_TRADITIONAL_TO_SIMPLIFIED))
+    for suffix in _LOOKUP_SUFFIXES:
+        if text.casefold().endswith(suffix):
+            text = text[: len(text) - len(suffix)]
+    return text
 
 
 def _local_now():
@@ -317,37 +356,182 @@ def _try_candidate(candidate):
     return result, None
 
 
+def _is_wikidata_transport_error(error):
+    return isinstance(
+        error, (URLError, TimeoutError, socket.timeout, ConnectionError, OSError)
+    )
+
+
+def _wikidata_candidates(name):
+    """Return deterministic english candidates from Wikidata, else a stable reason."""
+    query_name = _normalize_zh_for_lookup(name)
+    try:
+        identity = wikidata.resolve_team_identity(query_name)
+    except Exception as error:  # noqa: BLE001 - classified below
+        if _is_wikidata_transport_error(error):
+            return {
+                "status": "network_error",
+                "candidates": [],
+                "reason": f"wikidata_network_error: {type(error).__name__}",
+                "english_name": None,
+            }
+        return {
+            "status": "unresolved",
+            "candidates": [],
+            "reason": f"wikidata_unresolved: {type(error).__name__}",
+            "english_name": None,
+        }
+    if not isinstance(identity, dict) or identity.get("status") != "resolved":
+        reason = identity.get("reason") if isinstance(identity, dict) else "unknown"
+        return {
+            "status": "unresolved",
+            "candidates": [],
+            "reason": f"wikidata_unresolved: {reason}",
+            "english_name": None,
+        }
+    # A normalized query must not silently adopt a clearly different entity.
+    if query_name != _compact_lookup_name(name):
+        qid_name = _compact_lookup_name(str(identity.get("chinese_name") or ""))
+        if abs(len(qid_name) - len(_compact_lookup_name(name))) > 2:
+            return {
+                "status": "unresolved",
+                "candidates": [],
+                "reason": "wikidata_unresolved: wikidata_name_length_mismatch",
+                "english_name": None,
+            }
+    english_names = []
+    for value in identity.get("english_names") or []:
+        if isinstance(value, str) and value.strip() and value.strip() not in english_names:
+            english_names.append(value.strip())
+    if not english_names:
+        single = identity.get("english_name")
+        if isinstance(single, str) and single.strip():
+            english_names.append(single.strip())
+    if not english_names:
+        return {
+            "status": "unresolved",
+            "candidates": [],
+            "reason": "wikidata_unresolved: wikidata_english_label_unavailable",
+            "english_name": None,
+        }
+    return {
+        "status": "resolved",
+        "candidates": english_names[:MAX_WIKIDATA_CANDIDATES],
+        "reason": None,
+        "english_name": english_names[0],
+    }
+
+
 def _resolve_names(names, counter):
-    """Translate Chinese names in bounded batches, then verify each candidate."""
-    chinese = [name for name in names if CJK_PATTERN.search(name)]
-    translated = {}
-    for start in range(0, len(chinese), LLM_BATCH_SIZE):
-        batch = chinese[start : start + LLM_BATCH_SIZE]
-        translated.update(_translate_batch(batch, counter))
+    """Deterministic Wikidata candidates first, LLM translation only as fallback."""
     results = {}
+    llm_queue = []  # (name, earlier_detail, earlier_candidates)
     for name in names:
-        if CJK_PATTERN.search(name):
-            candidates = translated.get(name, [])
-            if not candidates:
-                results[name] = (None, [], "llm_translation_failed")
-                continue
+        if not CJK_PATTERN.search(name):
+            result, reason = _try_candidate(name)
+            if result is not None:
+                results[name] = (
+                    result, [name], None,
+                    {"evidence": "fotmob_search", "wikidata": None},
+                )
+            else:
+                results[name] = (None, [name], reason, None)
+            continue
+        wd = _wikidata_candidates(name)
+        if wd["status"] == "network_error":
+            results[name] = (None, [], wd["reason"], None)
+            continue
+        deterministic = wd["candidates"]
+        if deterministic:
             adopted = None
-            for candidate in candidates:
+            for candidate in deterministic:
                 result, _reason = _try_candidate(candidate)
                 if result is not None:
                     adopted = result
                     break
+            if adopted is not None:
+                results[name] = (
+                    adopted, deterministic, None,
+                    {
+                        "evidence": "wikidata_search",
+                        "wikidata": wd.get("english_name"),
+                        "wikidata_candidates": deterministic,
+                    },
+                )
+                continue
+            llm_queue.append((name, "no_deterministic_candidate", deterministic))
+        else:
+            llm_queue.append((name, wd["reason"], []))
+
+    translated = {}
+    for start in range(0, len(llm_queue), LLM_BATCH_SIZE):
+        batch = [item[0] for item in llm_queue[start : start + LLM_BATCH_SIZE]]
+        translated.update(_translate_batch(batch, counter))
+
+    for name, earlier_detail, earlier_candidates in llm_queue:
+        candidates = translated.get(name, [])
+        if not candidates:
+            if earlier_candidates:
+                # We did have deterministic candidates; the LLM path also failed.
+                reason = "no_deterministic_candidate: llm_translation_failed"
+            else:
+                reason = f"llm_translation_failed: {earlier_detail}"
+            results[name] = (None, earlier_candidates, reason, None)
+            continue
+        adopted = None
+        for candidate in candidates:
+            result, _reason = _try_candidate(candidate)
+            if result is not None:
+                adopted = result
+                break
+        if adopted is not None:
             results[name] = (
-                (adopted, candidates, None)
-                if adopted is not None
-                else (None, candidates, "no_candidate_passed")
+                adopted, candidates, None,
+                {"evidence": "fotmob_search", "wikidata": None},
             )
         else:
-            result, reason = _try_candidate(name)
             results[name] = (
-                (result, [name], None) if result is not None else (None, [name], reason)
+                None, candidates, f"no_candidate_passed: {earlier_detail}", None,
             )
     return results
+
+
+def _append_canonical_rows(rows):
+    """Append only newly adopted identities; never rewrite existing lines."""
+    if not rows:
+        return 0
+    seen = set()
+    if CANONICAL_PATH.exists():
+        for line in CANONICAL_PATH.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                seen.add(json.loads(line).get("zh_official"))
+            except ValueError:
+                continue
+    new_rows = [row for row in rows if row["zh_official"] not in seen]
+    if not new_rows:
+        return 0
+    with CANONICAL_PATH.open("a", encoding="utf-8") as handle:
+        for row in new_rows:
+            handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+    return len(new_rows)
+
+
+def _canonical_row(name, result, meta, adopted_at):
+    meta = meta or {}
+    return {
+        "zh_official": name,
+        "en": result.get("team_name"),
+        "ja": None,
+        "source_names": {
+            "fotmob": result.get("team_name"),
+            "wikidata": meta.get("wikidata"),
+        },
+        "adopted_at": adopted_at,
+        "evidence": meta.get("evidence", "fotmob_search"),
+    }
 
 
 def main(argv=None):
@@ -410,6 +594,7 @@ def main(argv=None):
 
     planned_aliases = []
     planned_registry = []
+    canonical_rows = []
     pending = []
     seen_keys = set()
     for name in targets:
@@ -417,7 +602,9 @@ def main(argv=None):
         if key in seen_keys:
             continue
         seen_keys.add(key)
-        result, candidates, reason = results.get(name, (None, [], "no_candidate_passed"))
+        result, candidates, reason, meta = results.get(
+            name, (None, [], "no_candidate_passed", None)
+        )
         if result is None:
             pending.append({"zh": name, "candidates": candidates, "reason": reason})
             continue
@@ -442,6 +629,7 @@ def main(argv=None):
         planned_aliases.append((key, entry))
         if key not in registry_teams:
             planned_registry.append((key, registry_entry))
+        canonical_rows.append(_canonical_row(name, result, meta, now_iso))
 
     if args.dry_run:
         for key, entry in planned_aliases:
@@ -465,6 +653,11 @@ def main(argv=None):
                 json.dumps({"planned": "pending", "entry": item}, ensure_ascii=False),
                 file=sys.stderr,
             )
+        for row in canonical_rows:
+            print(
+                json.dumps({"planned": "canonical", "entry": row}, ensure_ascii=False),
+                file=sys.stderr,
+            )
         print("[info] dry-run: no bytes written", file=sys.stderr)
     else:
         for path in (ALIAS_PATH, REGISTRY_PATH):
@@ -484,10 +677,25 @@ def main(argv=None):
             pending_payload,
             b"\n",
         )
+        written = _append_canonical_rows(canonical_rows)
+        if written:
+            print(f"[info] canonical rows appended: {written}", file=sys.stderr)
         for key, _entry in planned_aliases:
             print(f"[info] added alias: {key}", file=sys.stderr)
         for item in pending:
             print(f"[info] pending: {item['zh']} ({item['reason']})", file=sys.stderr)
+
+    nonempty = 0
+    reason_counts = {}
+    for name in targets:
+        _result, _candidates, _reason, _meta = results.get(
+            name, (None, [], "no_candidate_passed", None)
+        )
+        if _candidates:
+            nonempty += 1
+        if _reason:
+            base = _reason.split(":", 1)[0]
+            reason_counts[base] = reason_counts.get(base, 0) + 1
 
     summary = {
         "timestamp": datetime.now(timezone.utc).astimezone().isoformat(),
@@ -496,6 +704,8 @@ def main(argv=None):
         "already_known": already_known,
         "added": len(planned_aliases),
         "pending": len(pending),
+        "nonempty_candidates": nonempty,
+        "reason_counts": reason_counts,
         "llm_calls": counter["llm_calls"],
     }
     print(json.dumps(summary, ensure_ascii=False))
