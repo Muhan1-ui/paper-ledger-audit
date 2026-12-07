@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from decimal import Decimal, localcontext
 from email.utils import parsedate_to_datetime
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 
 from .transport import coordinated_public_request, proxy_mapping
@@ -232,9 +232,29 @@ def _registry_team_entry(team_name):
             continue
         for key in keys:
             entry = teams.get(key)
-            if isinstance(entry, dict) and entry.get("source_url"):
+            if isinstance(entry, dict) and _is_fotmob_registry_entry(entry):
                 return dict(entry)
     return None
+
+
+def _is_fotmob_registry_entry(entry):
+    """True only when the registry entry really points at a FotMob team page.
+
+    The same registries also store Understat/xGsource resolutions, so trusting
+    any entry with a source_url handed FotMob an Understat URL and made every
+    xG fetch fail with "__NEXT_DATA__ block was not found".
+    """
+    provider = entry.get("source_provider")
+    if provider is not None and str(provider).strip().lower() != "fotmob":
+        return False
+    source_url = entry.get("source_url")
+    if not isinstance(source_url, str):
+        return False
+    try:
+        host = urlsplit(source_url).hostname or ""
+    except ValueError:
+        return False
+    return host.lower().endswith("fotmob.com")
 
 
 def discover_team_stats_url(team_name, minimum_score=0.90, tie_margin=0.04):
@@ -311,7 +331,7 @@ def discover_match_team_stats_urls(home_team, away_team):
 
 def _next_data(page_html):
     match = re.search(
-        r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>',
+        r'<script[^>]*\bid="__NEXT_DATA__"[^>]*>(.*?)</script>',
         page_html,
         re.S,
     )
