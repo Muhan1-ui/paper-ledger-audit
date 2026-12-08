@@ -31,6 +31,7 @@ from typing import Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, 
 from urllib.request import ProxyHandler, Request, build_opener
 
 from . import wikidata
+from .atomicio import _atomic_write_text
 from .resolver import cached_wikidata_team_identity, normalize_team_name
 
 DATA_DIR = Path(__file__).resolve().parent / "data"
@@ -525,9 +526,8 @@ def write_wikidata_cache(
     teams: Mapping[str, Mapping[str, object]], path: Path = WIKIDATA_CACHE_PATH
 ) -> None:
     path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(
+    _atomic_write_text(
+        path,
         json.dumps(
             {"version": 1, "teams": teams},
             ensure_ascii=False,
@@ -535,9 +535,7 @@ def write_wikidata_cache(
             sort_keys=True,
         )
         + "\n",
-        encoding="utf-8",
     )
-    temporary.replace(path)
 
 
 def _wikidata_failure(team_name: str, error: BaseException) -> dict:

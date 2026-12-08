@@ -8,6 +8,7 @@ from difflib import SequenceMatcher
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
+from .atomicio import _atomic_write_text
 from .sporttery import collect_schedule
 
 
@@ -228,9 +229,7 @@ def import_reviewed_fotmob_search_aliases(registry_path, input_path):
             raise ValueError("reviewed FotMob search alias conflicts with an existing query keyword")
     registry["aliases"].update(updates)
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(json.dumps(registry, ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8")
-    temporary.replace(path)
+    _atomic_write_text(path, json.dumps(registry, ensure_ascii=False, sort_keys=True) + "\n")
     return registry
 
 
@@ -479,9 +478,7 @@ def record_adopted_aliases(registry_path, sporttery, adopted):
         }
     registry["aliases"].update(updates)
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(json.dumps(registry, ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8")
-    temporary.replace(path)
+    _atomic_write_text(path, json.dumps(registry, ensure_ascii=False, sort_keys=True) + "\n")
     return registry
 
 
@@ -571,9 +568,7 @@ def import_manual_understat_aliases(registry_path, input_payload):
             raise ValueError("manual Understat alias conflicts with an existing provider identity")
     registry["aliases"].update(updates)
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(json.dumps(registry, ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8")
-    temporary.replace(path)
+    _atomic_write_text(path, json.dumps(registry, ensure_ascii=False, sort_keys=True) + "\n")
     return registry
 
 
@@ -686,9 +681,7 @@ def record_fotmob_team_identity(registry_path, official_team, candidate):
             "verified_at": datetime.now(timezone.utc).isoformat(),
         }
         path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_suffix(path.suffix + ".tmp")
-        temporary.write_text(json.dumps(registry, ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8")
-        temporary.replace(path)
+        _atomic_write_text(path, json.dumps(registry, ensure_ascii=False, sort_keys=True) + "\n")
         return registry
 
 
@@ -789,9 +782,7 @@ def record_wikidata_team_identity(registry_path, identity):
             "verified_at": datetime.now(timezone.utc).isoformat(),
         }
         path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_suffix(path.suffix + ".tmp")
-        temporary.write_text(json.dumps(registry, ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8")
-        temporary.replace(path)
+        _atomic_write_text(path, json.dumps(registry, ensure_ascii=False, sort_keys=True) + "\n")
         return registry
 
 
@@ -872,9 +863,7 @@ def record_source_links(registry_path, match, links):
                     "verified_at": now,
                 }
         path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_suffix(path.suffix + ".tmp")
-        temporary.write_text(json.dumps(registry, ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8")
-        temporary.replace(path)
+        _atomic_write_text(path, json.dumps(registry, ensure_ascii=False, sort_keys=True) + "\n")
         return registry
 
 
