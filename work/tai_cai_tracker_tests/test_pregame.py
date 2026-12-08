@@ -1227,5 +1227,116 @@ class PregameBundleTests(unittest.TestCase):
         self.assertEqual(bundle["evidence_event_inputs"], [])
 
 
+    def test_collect_bundle_records_433_error_when_xgscore_takes_over(self):
+        match = {
+            "match_id": 20990101001,
+            "competition": "Eliteserien",
+            "home_team": "Molde",
+            "away_team": "KFUM",
+            "kickoff_at": "2099-01-01T20:00:00+08:00",
+            "official_source_url": "https://official.example.test/matches/20990101001",
+        }
+        official = {"official_source_url": match["official_source_url"], "official_markets": {"spf": {
+            "status": "frozen", "published_at": "2099-01-01T10:00:00+08:00",
+            "fixed_prizes": {"home_win": "2.00", "draw": "3.00", "away_win": "4.00"},
+        }}}
+        xgscore = {
+            "provider": "xGscore",
+            "captured_at": "2099-01-01T10:02:00+08:00",
+            "source_url": "https://xgscore.io/norway-eliteserien/molde-kfum/xgscore",
+            "market": {"market_name": "1X2", "rows": [{
+                "label": "1X2", "bookmaker": "1xbet",
+                "prices": {"home_win": "1.90", "draw": "3.50", "away_win": "4.00"},
+            }]},
+            "xg_inputs": {
+                "source_url": "https://xgscore.io/norway-eliteserien/molde-kfum/xgscore",
+                "home_xg": "1.5", "away_xg": "1.0", "model_version": "poisson-v1",
+                "model_weight": "0.40", "confidence_ceiling": "medium",
+                "evidence": {
+                    "source_url": "https://xgscore.io/norway-eliteserien/molde-kfum/xgscore",
+                    "captured_at": "2099-01-01T10:02:00+08:00",
+                    "published_at_unavailable_reason": "source does not expose publication time",
+                    "competition": "Eliteserien", "season": "2099", "sample_matches": 18,
+                    "scope": "league_total", "home_attack_xg": "27", "home_defense_xga": "18",
+                    "away_attack_xg": "18", "away_defense_xga": "27", "formula": "test",
+                },
+            },
+            "stat_observations": [],
+        }
+
+        with patch("outputs.tai_cai_tracker.pregame.collect_fixed_bonus", return_value=official), \
+             patch("outputs.tai_cai_tracker.pregame.collect_433", side_effect=OSError("433 down")) as collect_433, \
+             patch("outputs.tai_cai_tracker.pregame.collect_xgscore", return_value=xgscore) as collect_xgscore, \
+             patch("outputs.tai_cai_tracker.pregame.resolve_context_event", return_value={"status": "skipped", "reason": "test"}):
+            bundle = collect_pregame_bundle(
+                match["match_id"],
+                "https://www.433.cool/zqzhishu/data/1.html",
+                schedule_match=match,
+                xgscore_url=xgscore["source_url"],
+            )
+
+        collect_433.assert_called_once()
+        collect_xgscore.assert_called_once()
+        self.assertEqual(bundle["odds_import_input"]["provider"], "xGscore")
+        entry = next(item for item in bundle["xg_source_cascade"] if item["provider"] == "433")
+        self.assertEqual(entry["status"], "unavailable")
+        self.assertTrue(entry["reason"].startswith("433_detail:"))
+
+    def test_collect_bundle_includes_433_error_when_both_sources_fail(self):
+        match = {
+            "match_id": 20990101001,
+            "competition": "Eliteserien",
+            "home_team": "Molde",
+            "away_team": "KFUM",
+            "kickoff_at": "2099-01-01T20:00:00+08:00",
+            "official_source_url": "https://official.example.test/matches/20990101001",
+        }
+        official = {"official_source_url": match["official_source_url"], "official_markets": {"spf": {
+            "status": "frozen", "published_at": "2099-01-01T10:00:00+08:00",
+            "fixed_prizes": {"home_win": "2.00", "draw": "3.00", "away_win": "4.00"},
+        }}}
+
+        with patch("outputs.tai_cai_tracker.pregame.collect_fixed_bonus", return_value=official), \
+             patch("outputs.tai_cai_tracker.pregame.collect_433", side_effect=OSError("433 down")), \
+             patch("outputs.tai_cai_tracker.pregame.collect_xgscore", side_effect=ValueError("no named 1x2")), \
+             patch("outputs.tai_cai_tracker.pregame.resolve_context_event", return_value={"status": "skipped", "reason": "test"}):
+            with self.assertRaises(ValueError) as raised:
+                collect_pregame_bundle(
+                    match["match_id"],
+                    "https://www.433.cool/zqzhishu/data/1.html",
+                    schedule_match=match,
+                    xgscore_url="https://xgscore.io/norway-eliteserien/molde-kfum/xgscore",
+                )
+
+        message = str(raised.exception)
+        self.assertIn("xgscore", message.lower())
+        self.assertIn("433_detail:", message)
+
+    def test_collect_bundle_does_not_call_xgscore_when_433_succeeds(self):
+        match = {
+            "match_id": 20990101001,
+            "competition": "Eliteserien",
+            "home_team": "Molde",
+            "away_team": "KFUM",
+            "kickoff_at": "2099-01-01T20:00:00+08:00",
+            "official_source_url": "https://official.example.test/matches/20990101001",
+        }
+        official = {"official_source_url": match["official_source_url"], "official_markets": {"spf": {
+            "status": "frozen", "published_at": "2099-01-01T10:00:00+08:00",
+            "fixed_prizes": {"home_win": "2.00", "draw": "3.00", "away_win": "4.00"},
+        }}}
+        odds = {"provider": "433", "source_url": "https://www.433.cool/zqzhishu/data/1.html", "captured_at": "2099-01-01T10:01:00+08:00", "market": {"market_name": "1X2", "rows": [{"bookmaker": "ExampleBook", "prices": {"home_win": "2.00", "draw": "3.00", "away_win": "4.00"}}]}}
+
+        with patch("outputs.tai_cai_tracker.pregame.collect_fixed_bonus", return_value=official), \
+             patch("outputs.tai_cai_tracker.pregame.collect_433", return_value=odds), \
+             patch("outputs.tai_cai_tracker.pregame.collect_match_xg_evidence", side_effect=ValueError("no fotmob")), \
+             patch("outputs.tai_cai_tracker.pregame.collect_understat_xg", side_effect=ValueError("no understat")), \
+             patch("outputs.tai_cai_tracker.pregame.collect_xgscore") as collect_xgscore, \
+             patch("outputs.tai_cai_tracker.pregame.resolve_context_event", return_value={"status": "skipped", "reason": "test"}):
+            collect_pregame_bundle(match["match_id"], odds["source_url"], schedule_match=match)
+
+        collect_xgscore.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

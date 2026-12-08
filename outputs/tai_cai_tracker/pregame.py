@@ -657,6 +657,9 @@ def build_pregame_bundle(
         kickoff_at=match["kickoff_at"],
     )
     spf = official["official_markets"]["spf"]
+    fixed_prizes = spf.get("fixed_prizes") if isinstance(spf, dict) else None
+    if fixed_prizes is None:
+        raise ValueError("official market spf is missing fixed_prizes")
     generated_at = generated_at or datetime.now(timezone.utc).astimezone().isoformat()
     context_event = _context_evidence_event(match, pregame_context)
     pregame_context = _snapshot_pregame_context(pregame_context)
@@ -678,7 +681,7 @@ def build_pregame_bundle(
             "home_team": match.get("home_team") or xg.get("home_team"),
             "away_team": match.get("away_team") or xg.get("away_team"),
         },
-        "fixed_prizes": spf["fixed_prizes"],
+        "fixed_prizes": fixed_prizes,
         "european_odds": {"capture_hash": "<fill_after_odds-import>"},
         "xg_inputs": xg["xg_inputs"],
     }
@@ -760,6 +763,9 @@ def build_xg_unavailable_bundle(
         "reason": "all_free_xg_sources_unavailable",
     }
     spf = official["official_markets"]["spf"]
+    fixed_prizes = spf.get("fixed_prizes") if isinstance(spf, dict) else None
+    if fixed_prizes is None:
+        raise ValueError("official market spf is missing fixed_prizes")
     prediction_input_template = {
         "market": "SPF",
         "match_id": match["match_id"],
@@ -774,7 +780,7 @@ def build_xg_unavailable_bundle(
             "home_team": match.get("home_team"),
             "away_team": match.get("away_team"),
         },
-        "fixed_prizes": spf["fixed_prizes"],
+        "fixed_prizes": fixed_prizes,
         "european_odds": {"capture_hash": "<fill_after_odds-import>"},
     }
     odds_import_input = {
@@ -1004,7 +1010,16 @@ def collect_pregame_bundle(
             else None
         )
         official = official_future.result()
-        european_odds = european_odds_future.result() if european_odds_future is not None else None
+        european_odds = None
+        european_433_error = None
+        if european_odds_future is not None:
+            try:
+                european_odds = european_odds_future.result()
+            except Exception as error:
+                # One bad 433 detail page must not sink the xG chain.
+                european_433_error = (
+                    f"433_detail: {type(error).__name__}: {str(error)[:120]}"
+                )
         schedule_future = (
             executor.submit(collect_schedule, method=method)
             if schedule_match is None
@@ -1075,8 +1090,13 @@ def collect_pregame_bundle(
                 kickoff_at=schedule_match["kickoff_at"],
             )
         except (OSError, ValueError, KeyError, TypeError) as error:
-            raise ValueError("xGscore fallback has no verified named 1X2 evidence") from error
+            message = "xGscore fallback has no verified named 1X2 evidence"
+            if european_433_error:
+                message += f" ({european_433_error})"
+            raise ValueError(message) from error
         european_odds = xgscore_candidate
+        if european_433_error is not None:
+            unavailable.append({"provider": "433", "reason": european_433_error})
 
     def add_candidate(provider, candidate):
         if _xg_evidence(candidate) is None:
@@ -1259,6 +1279,7 @@ def collect_auto_pregame_bundle(
     xgscore_url=None,
     xgscore_home_team=None,
     xgscore_away_team=None,
+    european_odds_reason=None,
 ):
     """Resolve 433 then run the normal free-source evidence cascade."""
     if schedule_match is None:
@@ -1337,7 +1358,8 @@ def collect_auto_pregame_bundle(
             if "xgscore_url" not in pregame_kwargs:
                 raise
     if european_odds_url is None and "xgscore_url" not in pregame_kwargs:
-        raise ValueError("European 1X2 source is unavailable from batch discovery")
+        reason = european_odds_reason or "no 433 detail URL and no xGscore URL"
+        raise ValueError(f"European 1X2 source is unavailable: {reason}")
     for name in ("home_fotmob_url", "away_fotmob_url"):
         if cached_links.get(name):
             pregame_kwargs[name] = cached_links[name]
