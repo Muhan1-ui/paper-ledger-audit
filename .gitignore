@@ -67,6 +67,8 @@ work/*.stderr.log
 work/*task-backup-*.xml
 # 一次性结算队列快照
 work/settlement-queue-*.json
+# 逐场 xG 原子表（每日抓取产物）
+work/xg_atomic.jsonl
 # 一次性赛前探针输出
 work/logs/preflight-probe-*.json
 # 本地 Codex 评审运行日志
