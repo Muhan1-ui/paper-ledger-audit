@@ -72,6 +72,7 @@ FOTMOB_PROXY = "http://127.0.0.1:7892"
 MINIMUM_SCORE = 0.95
 NETWORK_RETRIES = 2
 RETRY_INTERVAL_SECONDS = 2
+CANDIDATE_SEARCH_PACING_SECONDS = 2.0
 CJK_PATTERN = re.compile(
     r"[㐀-䶿一-鿿豈-﫿\U00020000-\U0002fa1f]"
 )
@@ -365,7 +366,7 @@ def _try_candidate(candidate):
         return None, "search_error"
     if not isinstance(result, dict):
         return None, "invalid_result"
-    team_id = result.get("team_id")
+    team_id = result.get("team_id") or result.get("source_team_id")
     score = result.get("score")
     if team_id in (None, ""):
         return None, "missing_team_id"
@@ -374,6 +375,22 @@ def _try_candidate(candidate):
     if score < MINIMUM_SCORE:
         return None, "score_below_threshold"
     return result, None
+
+
+def _try_candidates_with_pacing(candidates):
+    """Try candidates in order, sleeping between searches to avoid rate limits.
+
+    No sleep before the first search, so a single candidate never waits and a
+    candidate list that stops early (success) pays nothing extra."""
+    adopted = None
+    for index, candidate in enumerate(candidates):
+        if index:
+            time.sleep(CANDIDATE_SEARCH_PACING_SECONDS)
+        result, _reason = _try_candidate(candidate)
+        if result is not None:
+            adopted = result
+            break
+    return adopted
 
 
 def _is_wikidata_transport_error(error):
@@ -463,12 +480,9 @@ def _resolve_names(names, counter):
             continue
         deterministic = wd["candidates"]
         if deterministic:
-            adopted = None
-            for candidate in _sort_english_candidates(deterministic):
-                result, _reason = _try_candidate(candidate)
-                if result is not None:
-                    adopted = result
-                    break
+            adopted = _try_candidates_with_pacing(
+                _sort_english_candidates(deterministic)
+            )
             if adopted is not None:
                 results[name] = (
                     adopted, deterministic, None,
@@ -498,12 +512,7 @@ def _resolve_names(names, counter):
                 reason = f"llm_translation_failed: {earlier_detail}"
             results[name] = (None, earlier_candidates, reason, None)
             continue
-        adopted = None
-        for candidate in candidates:
-            result, _reason = _try_candidate(candidate)
-            if result is not None:
-                adopted = result
-                break
+        adopted = _try_candidates_with_pacing(candidates)
         if adopted is not None:
             results[name] = (
                 adopted, candidates, None,
@@ -635,14 +644,18 @@ def main(argv=None):
             "score": result["score"],
             "search_url": result["search_url"],
             "source_name": result["team_name"],
-            "source_team_id": str(result["team_id"]),
+            "source_team_id": str(
+                result.get("team_id") or result.get("source_team_id")
+            ),
             "source_url": result["source_url"],
         }
         registry_entry = {
             "score": result["score"],
             "search_url": result["search_url"],
             "source_name": result["team_name"],
-            "source_team_id": str(result["team_id"]),
+            "source_team_id": str(
+                result.get("team_id") or result.get("source_team_id")
+            ),
             "source_url": result["source_url"],
             "team_name": name,
         }
