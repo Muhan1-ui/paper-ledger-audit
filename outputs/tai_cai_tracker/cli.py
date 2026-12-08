@@ -40,6 +40,7 @@ from .ledger import (
     verify_settlement,
     verify_settlement_invalidation,
 )
+from .ledger_audit import ledger_audit, format_ledger_audit, append_audit_log
 from .fotmob import (
     FOTMOB_SEARCH_ALIASES,
     FotMobSearchResolutionError,
@@ -5102,6 +5103,17 @@ def _build_parser():
     )
     coverage_report_parser.add_argument("--days", type=int, default=7)
 
+    ledger_audit_parser = commands.add_parser(
+        "ledger-audit",
+        help="check prematch scheduler gaps, duplicate primaries, and stale pending predictions",
+    )
+    ledger_audit_parser.add_argument(
+        "ledger", nargs="?", default="outputs/tai_cai_tracker/data/paper_ledger.jsonl"
+    )
+    ledger_audit_parser.add_argument("--scheduler", default="work/logs/scheduler.jsonl")
+    ledger_audit_parser.add_argument("--days", type=int, default=30)
+    ledger_audit_parser.add_argument("--json-only", action="store_true")
+
     fotmob_source_prewarm_parser = commands.add_parser(
         "fotmob-source-prewarm",
         help="cache strictly resolved FotMob team links for upcoming official open matches",
@@ -5592,6 +5604,16 @@ def main(argv=None):
             summary = coverage_report(days=arguments.days)
             print(format_coverage_report(summary))
             print(json.dumps(summary, default=_json_default, ensure_ascii=False, sort_keys=True))
+        elif arguments.command == "ledger-audit":
+            summary = ledger_audit(
+                arguments.ledger,
+                scheduler_path=arguments.scheduler,
+                days=arguments.days,
+            )
+            if not arguments.json_only:
+                print(format_ledger_audit(summary))
+            print(json.dumps(summary, default=_json_default, ensure_ascii=False, sort_keys=True))
+            append_audit_log(summary)
         elif arguments.command == "fotmob-source-prewarm":
             print(json.dumps(
                 prewarm_fotmob_source_links(

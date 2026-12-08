@@ -64,6 +64,23 @@ TEAM_ALIASES = {
     frozenset(("伍尔弗汉普顿", "狼队")),
     frozenset(("萨巴赫", "沙巴巴库")),
     frozenset(("兰斯", "威姆斯")),
+    # 依据：scripts/probe_433_identity.py 在真实 433 列表逐行核对
+    frozenset(("曼联", "曼彻斯特联")),
+    frozenset(("莱红牛", "RB莱比锡")),
+    frozenset(("科莫", "科木")),
+    frozenset(("费内巴切", "费伦巴治")),
+    frozenset(("博德闪耀", "波杜基林特")),
+    frozenset(("圣吉联合", "圣吉罗斯")),
+    frozenset(("贝西克塔", "比锡达斯")),
+    frozenset(("比尔森", "皮尔森")),
+    frozenset(("比亚韦", "乔治罗尼亚")),
+    frozenset(("阿尔克马", "艾克马亚")),
+    frozenset(("格风暴", "格拉茨风暴")),
+    frozenset(("伍尔弗", "狼队")),
+}
+# 433 列表内两支队同时存在，模糊比例会误配，必须判死
+TEAM_ALIAS_CONFLICTS = {
+    frozenset(("曼联", "曼市联")),
 }
 
 
@@ -183,6 +200,8 @@ def _http_get(url):
 def _team_score(official, candidate):
     official = re.sub(r"[\s\-_.]", "", official).replace("足球俱乐部", "").replace("FC", "")
     candidate = re.sub(r"[\s\-_.]", "", candidate).replace("足球俱乐部", "").replace("FC", "")
+    if frozenset((official, candidate)) in TEAM_ALIAS_CONFLICTS:
+        return 0.0
     if frozenset((official, candidate)) in TEAM_ALIASES:
         return 1.0
     if official in candidate or candidate in official:
