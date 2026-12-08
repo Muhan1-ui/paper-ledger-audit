@@ -10,7 +10,8 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from outputs.tai_cai_tracker.ledger_audit import ledger_audit
+from outputs.tai_cai_tracker.ledger import _content_hash
+from outputs.tai_cai_tracker.ledger_audit import _run_counts, ledger_audit
 
 NOW = datetime(2026, 3, 1, 12, 0, tzinfo=timezone.utc)
 
@@ -39,8 +40,26 @@ def _prediction(match_id, kickoff_at, content_hash, captured_at=None, role="prim
     return record
 
 
-def _scheduler(timestamp, mode="prematch", status="completed"):
-    return {"mode": mode, "status": status, "timestamp": timestamp}
+def _scheduler(timestamp, mode="prematch", status="completed", **extra):
+    record = {"mode": mode, "status": status, "timestamp": timestamp}
+    record.update(extra)
+    return record
+
+
+def _void(prediction, **overrides):
+    record = {
+        "record_type": "prediction_void",
+        "status": "voided",
+        "prediction_hash": prediction["content_hash"],
+        "voided_at": _ts(),
+        "reason_code": "official_result_unavailable",
+        "reason": "官方结果未发布",
+        "match_id": prediction["match_id"],
+        "kickoff_at": prediction["kickoff_at"],
+    }
+    record.update(overrides)
+    record["content_hash"] = _content_hash(record)
+    return record
 
 
 def _run(ledger_records, scheduler_records, days=30):
@@ -55,21 +74,68 @@ def _run(ledger_records, scheduler_records, days=30):
 
 class LedgerAuditTests(unittest.TestCase):
     def test_window_gaps_lists_days_without_predictions(self):
-        # Scheduler completed prematch on 3 days; ledger only covers 2 of them.
+        # Scheduler completed prematch on 3 past days; ledger covers 2 of them.
+        # Today (2026-03-01) is still in progress and must not be a gap.
         scheduler = [
-            _scheduler("2026-02-27T09:00:00+08:00"),
-            _scheduler("2026-02-28T09:00:00+08:00"),
-            _scheduler("2026-03-01T09:00:00+08:00"),
-            _scheduler("2026-02-26T09:00:00+08:00", status="failed"),
-            _scheduler("2026-02-26T09:00:00+08:00", mode="review"),
+            _scheduler("2026-02-26T09:00:00+08:00", eligible_count=4, frozen_count=1),
+            # Counts may also sit in the line's JSON output payload.
+            _scheduler(
+                "2026-02-26T21:00:00+08:00",
+                output=['{"eligible_count": 2, "frozen_count": 1}'],
+            ),
+            _scheduler("2026-02-27T09:00:00+08:00", eligible_count=3, frozen_count=3),
+            _scheduler("2026-02-28T09:00:00+08:00", eligible_count=3, frozen_count=2),
+            _scheduler("2026-03-01T09:00:00+08:00", eligible_count=5, frozen_count=0),
+            _scheduler("2026-02-25T09:00:00+08:00", status="failed"),
+            _scheduler("2026-02-25T09:00:00+08:00", mode="review"),
         ]
         ledger = [
             _prediction("A1", _ts(-1), "h1", captured_at="2026-02-27T08:00:00+08:00"),
             _prediction("A2", _ts(-1), "h2", captured_at="2026-02-28T08:00:00+08:00"),
         ]
         result = _run(ledger, scheduler)
-        self.assertEqual(result["window_gaps"]["dates"], ["2026-03-01"])
-        self.assertEqual(result["window_gaps"]["count"], 1)
+        gaps = result["window_gaps"]
+        self.assertEqual(gaps["dates"], ["2026-02-26"])
+        self.assertEqual(gaps["count"], 1)
+        self.assertEqual(
+            gaps["gaps"],
+            [
+                {
+                    "date": "2026-02-26",
+                    "prematch_runs": 2,
+                    "eligible_total": 6,
+                    "frozen_total": 2,
+                }
+            ],
+        )
+
+    def test_today_with_collection_but_no_prediction_is_not_a_gap(self):
+        scheduler = [
+            _scheduler("2026-02-28T09:00:00+08:00", eligible_count=1, frozen_count=1),
+            _scheduler("2026-03-01T09:00:00+08:00", eligible_count=5, frozen_count=0),
+        ]
+        ledger = [
+            _prediction("T1", _ts(-1), "h1", captured_at="2026-02-28T08:00:00+08:00"),
+        ]
+        result = _run(ledger, scheduler)
+        self.assertEqual(result["window_gaps"]["dates"], [])
+        self.assertEqual(result["window_gaps"]["gaps"], [])
+        self.assertEqual(result["window_gaps"]["count"], 0)
+
+    def test_gap_with_zero_eligible_still_listed(self):
+        scheduler = [_scheduler("2026-02-25T09:00:00+08:00")]
+        result = _run([], scheduler)
+        self.assertEqual(
+            result["window_gaps"]["gaps"],
+            [
+                {
+                    "date": "2026-02-25",
+                    "prematch_runs": 1,
+                    "eligible_total": 0,
+                    "frozen_total": 0,
+                }
+            ],
+        )
 
     def test_duplicate_primary_flags_same_match(self):
         ledger = [
@@ -108,6 +174,51 @@ class LedgerAuditTests(unittest.TestCase):
         self.assertEqual(items[0]["days_overdue"], 40)
         self.assertEqual(items[0]["home_team"], "Home")
         self.assertEqual(items[0]["away_team"], "Away")
+
+    def test_invalid_void_does_not_suppress_stale_pending(self):
+        stale = _prediction("周日301", _ts(40), "stalehash0000000")
+        void = _void(stale)
+        del void["reason"]
+        void.pop("content_hash")
+        void["content_hash"] = _content_hash(void)
+        result = _run([stale, void], [])
+        stale_pending = result["stale_pending"]
+        self.assertEqual(stale_pending["count"], 1)
+        self.assertEqual(stale_pending["voided_skipped"], 0)
+        self.assertEqual(stale_pending["invalid_void"], 1)
+        self.assertEqual(stale_pending["items"][0]["match_id"], "周日301")
+
+    def test_void_with_mismatched_identity_is_counted_invalid(self):
+        stale = _prediction("周日301", _ts(40), "stalehash0000000")
+        result = _run([stale, _void(stale, match_id="周日999")], [])
+        stale_pending = result["stale_pending"]
+        self.assertEqual(stale_pending["count"], 1)
+        self.assertEqual(stale_pending["voided_skipped"], 0)
+        self.assertEqual(stale_pending["invalid_void"], 1)
+
+    def test_run_counts_normalizes_output_shapes(self):
+        self.assertEqual(
+            _run_counts({"output": ['{"eligible_count": 2, "frozen_count": 1}']}),
+            (2, 1),
+        )
+        self.assertEqual(
+            _run_counts({"output": {"eligible_count": 3, "frozen_count": 2}}),
+            (3, 2),
+        )
+        self.assertEqual(
+            _run_counts({"output": '{"eligible_count": 4, "frozen_count": 3}'}),
+            (4, 3),
+        )
+
+    def test_run_counts_none_line_counts_fall_back_to_output(self):
+        self.assertEqual(
+            _run_counts({
+                "eligible_count": None,
+                "frozen_count": None,
+                "output": [{"eligible_count": 5, "frozen_count": 4}],
+            }),
+            (5, 4),
+        )
 
     def test_all_clean_yields_empty_sections(self):
         scheduler = [_scheduler("2026-02-27T09:00:00+08:00")]

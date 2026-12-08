@@ -29,6 +29,7 @@ COLLECTION_FAILURE_REASONS = frozenset({
     "other",
 })
 SETTLEMENT_INVALIDATION_REASONS = frozenset({"identity_mismatch"})
+PREDICTION_VOID_REASONS = frozenset({"official_result_unavailable"})
 ALL_MARKET_OPTIONS = {
     "spf": OUTCOME_OPTIONS,
     "hhad": OUTCOME_OPTIONS,
@@ -667,7 +668,7 @@ def invalidate_settlement(settlement_record, payload):
     if prediction_hash != settlement_record["prediction_hash"]:
         raise ValueError("prediction_hash does not match the supplied settlement")
     _parse_timestamp(payload["invalidated_at"], "invalidated_at")
-    if payload["reason_code"] not in SETTLEMENT_INVALIDATION_REASONS:
+    if not isinstance(payload["reason_code"], str) or payload["reason_code"] not in SETTLEMENT_INVALIDATION_REASONS:
         raise ValueError("settlement invalidation reason_code is invalid")
     if not isinstance(payload["reason"], str) or not payload["reason"].strip():
         raise ValueError("settlement invalidation reason is invalid")
@@ -709,12 +710,66 @@ def verify_settlement_invalidation(record):
     _settlement_hash(record["settlement_hash"], "settlement_hash")
     _settlement_hash(record["prediction_hash"], "prediction_hash")
     _parse_timestamp(record["invalidated_at"], "invalidated_at")
-    if record["reason_code"] not in SETTLEMENT_INVALIDATION_REASONS:
+    if not isinstance(record["reason_code"], str) or record["reason_code"] not in SETTLEMENT_INVALIDATION_REASONS:
         raise ValueError("settlement invalidation reason_code is invalid")
     if not isinstance(record["reason"], str) or not record["reason"].strip():
         raise ValueError("settlement invalidation reason is invalid")
     if not _is_url(record["official_result_url"]):
         raise ValueError("settlement invalidation official_result_url must be an HTTP(S) URL")
     _official_result_identity(record["official_result_identity"])
+    _verify_content_hash(record)
+    return record
+
+
+def void_prediction(prediction_record, payload):
+    """Append-only void of a frozen prediction that has no settlement record."""
+    verify_prediction(prediction_record)
+    required_fields = {"voided_at", "reason_code", "reason"}
+    if not isinstance(payload, Mapping) or set(payload) != required_fields:
+        raise ValueError("prediction void input has invalid fields")
+    _parse_timestamp(payload["voided_at"], "voided_at")
+    if not isinstance(payload["reason_code"], str) or payload["reason_code"] not in PREDICTION_VOID_REASONS:
+        raise ValueError("prediction void reason_code is invalid")
+    if not isinstance(payload["reason"], str) or not payload["reason"].strip():
+        raise ValueError("prediction void reason is invalid")
+    record = {
+        "record_type": "prediction_void",
+        "status": "voided",
+        "prediction_hash": prediction_record["content_hash"],
+        "voided_at": payload["voided_at"],
+        "reason_code": payload["reason_code"],
+        "reason": payload["reason"],
+        "match_id": prediction_record["match_id"],
+        "kickoff_at": prediction_record["kickoff_at"],
+    }
+    record["content_hash"] = _content_hash(record)
+    return record
+
+
+def verify_prediction_void(record):
+    required_fields = {
+        "record_type",
+        "status",
+        "prediction_hash",
+        "voided_at",
+        "reason_code",
+        "reason",
+        "match_id",
+        "kickoff_at",
+        "content_hash",
+    }
+    if not isinstance(record, Mapping) or set(record) != required_fields:
+        raise ValueError("prediction void record has invalid fields")
+    if record.get("record_type") != "prediction_void" or record.get("status") != "voided":
+        raise ValueError("record is not a prediction void")
+    _settlement_hash(record["prediction_hash"], "prediction_hash")
+    _parse_timestamp(record["voided_at"], "voided_at")
+    if not isinstance(record["reason_code"], str) or record["reason_code"] not in PREDICTION_VOID_REASONS:
+        raise ValueError("prediction void reason_code is invalid")
+    if not isinstance(record["reason"], str) or not record["reason"].strip():
+        raise ValueError("prediction void reason is invalid")
+    if not _is_valid_match_id(record["match_id"]):
+        raise ValueError("match_id must be an 11-digit ID or a Chinese Sports Lottery weekday sequence")
+    _parse_timestamp(record["kickoff_at"], "kickoff_at")
     _verify_content_hash(record)
     return record

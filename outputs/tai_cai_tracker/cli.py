@@ -37,8 +37,11 @@ from .ledger import (
     settle_prediction,
     verify_odds_capture,
     verify_prediction,
+    verify_prediction_void,
     verify_settlement,
     verify_settlement_invalidation,
+    void_prediction,
+    _parse_timestamp,
 )
 from .ledger_audit import ledger_audit, format_ledger_audit, append_audit_log
 from .fotmob import (
@@ -875,8 +878,10 @@ def read_records(ledger_path):
     path = Path(ledger_path)
     records = []
     prediction_hashes = set()
+    predictions_by_hash = {}
     settlement_hashes = set()
     invalidated_settlement_hashes = set()
+    voided_prediction_hashes = set()
     with path.open("r", encoding="utf-8") as ledger_file:
         for line_number, line in enumerate(ledger_file, start=1):
             if not line.strip():
@@ -905,6 +910,7 @@ def read_records(ledger_path):
                 _restore_model_decimals(record)
                 verify_prediction(record)
                 prediction_hashes.add(record["content_hash"])
+                predictions_by_hash[record["content_hash"]] = record
             elif record.get("record_type") == "odds_capture":
                 try:
                     record["odds"] = _odds(record["odds"])
@@ -933,6 +939,25 @@ def read_records(ledger_path):
                         f"settlement invalidation on line {line_number} duplicates a prior invalidation"
                     )
                 invalidated_settlement_hashes.add(record["settlement_hash"])
+            elif record.get("record_type") == "prediction_void":
+                verify_prediction_void(record)
+                if record["prediction_hash"] not in prediction_hashes:
+                    raise ValueError(
+                        f"prediction void references no prior prediction on line {line_number}"
+                    )
+                prediction = predictions_by_hash[record["prediction_hash"]]
+                if (
+                    record["match_id"] != prediction["match_id"]
+                    or record["kickoff_at"] != prediction["kickoff_at"]
+                ):
+                    raise ValueError(
+                        f"prediction void identity mismatch on line {line_number}"
+                    )
+                if record["prediction_hash"] in voided_prediction_hashes:
+                    raise ValueError(
+                        f"prediction void duplicates a prior prediction void on line {line_number}"
+                    )
+                voided_prediction_hashes.add(record["prediction_hash"])
             elif record.get("record_type") == "all_market_snapshot":
                 _restore_all_market_decimals(record)
                 verify_all_market_snapshot(record)
@@ -1000,6 +1025,14 @@ def _invalidated_settlement_hashes(records):
     }
 
 
+def _voided_prediction_hashes(records):
+    return {
+        record["prediction_hash"]
+        for record in records
+        if record.get("record_type") == "prediction_void"
+    }
+
+
 def settle(ledger_path, prediction_hash, actual_outcome, official_result_url, final_score=None):
     records = read_records(ledger_path)
     prediction = next(
@@ -1013,6 +1046,12 @@ def settle(ledger_path, prediction_hash, actual_outcome, official_result_url, fi
     )
     if prediction is None:
         raise ValueError("no frozen prediction has the supplied content hash")
+    if any(
+        record.get("record_type") == "prediction_void"
+        and record.get("prediction_hash") == prediction_hash
+        for record in records
+    ):
+        raise ValueError("prediction has been voided and cannot be settled")
     invalidated_settlement_hashes = _invalidated_settlement_hashes(records)
     if any(
         record.get("record_type") == "settlement"
@@ -1051,6 +1090,80 @@ def settlement_invalidate(input_path, ledger_path):
     record = invalidate_settlement(settlement, payload)
     _append_record(ledger_path, record)
     return record
+
+
+def void_unsettled_prediction(
+    ledger_path, match_id, kickoff, reason, reason_code="official_result_unavailable"
+):
+    with _ledger_operation_lock(ledger_path):
+        return _void_unsettled_prediction(
+            ledger_path, match_id, kickoff, reason, reason_code
+        )
+
+
+def _void_unsettled_prediction(
+    ledger_path, match_id, kickoff, reason, reason_code="official_result_unavailable"
+):
+    """Void the single primary prediction for a match without touching its line."""
+    kickoff_at = _parse_timestamp(kickoff, "kickoff")
+    records = read_records(ledger_path)
+    candidates = [
+        record
+        for record in records
+        if record.get("record_type") == "prediction"
+        and record.get("match_id") == match_id
+        and _parse_timestamp(record.get("kickoff_at"), "kickoff_at") == kickoff_at
+        and record.get("prediction_role", "primary") == "primary"
+    ]
+    if len(candidates) != 1:
+        raise ValueError(
+            f"expected exactly one primary prediction for {match_id} @ {kickoff}, "
+            f"found {len(candidates)}"
+        )
+    prediction = candidates[0]
+    invalidated_settlement_hashes = _invalidated_settlement_hashes(records)
+    if any(
+        record.get("record_type") == "settlement"
+        and record.get("prediction_hash") == prediction["content_hash"]
+        and record.get("content_hash") not in invalidated_settlement_hashes
+        for record in records
+    ):
+        raise ValueError("prediction already has a settlement")
+    existing = next(
+        (
+            record for record in records
+            if record.get("record_type") == "prediction_void"
+            and record.get("prediction_hash") == prediction["content_hash"]
+        ),
+        None,
+    )
+    if existing is not None:
+        return {
+            "status": "already_voided",
+            "match_id": existing["match_id"],
+            "kickoff_at": existing["kickoff_at"],
+            "reason_code": existing["reason_code"],
+            "reason": existing["reason"],
+            "prediction_hash": existing["prediction_hash"],
+            "void_hash": existing["content_hash"],
+            "pending_remaining": settlement_queue(records)["pending_predictions"],
+        }
+    record = void_prediction(prediction, {
+        "voided_at": datetime.now(timezone.utc).isoformat(),
+        "reason_code": reason_code,
+        "reason": reason,
+    })
+    _append_record(ledger_path, record)
+    return {
+        "status": "voided",
+        "match_id": record["match_id"],
+        "kickoff_at": record["kickoff_at"],
+        "reason_code": record["reason_code"],
+        "reason": record["reason"],
+        "prediction_hash": record["prediction_hash"],
+        "void_hash": record["content_hash"],
+        "pending_remaining": settlement_queue(records + [record])["pending_predictions"],
+    }
 
 
 def _official_market_inputs(payload, prediction, require_complete=False):
@@ -4318,6 +4431,10 @@ def all_market_settle(input_path, ledger_path):
     snapshot = next((record for record in records if record.get("record_type") == "all_market_snapshot" and record.get("content_hash") == payload["snapshot_hash"]), None)
     if snapshot is None:
         raise ValueError("all-market settlement requires an existing snapshot")
+    if snapshot["prediction_hash"] in _voided_prediction_hashes(records):
+        raise ValueError(
+            "all-market snapshot belongs to a prediction that has been voided"
+        )
     if any(record.get("record_type") == "all_market_settlement" and record.get("snapshot_hash") == snapshot["content_hash"] for record in records):
         raise ValueError("all-market snapshot has already been settled")
     result = settle_all_market_snapshot(snapshot, {
@@ -4546,10 +4663,12 @@ def _sporttery_settle_batch(ledger_path, match_dates=()):
         if record.get("record_type") == "settlement"
         and record["content_hash"] not in invalidated_settlement_hashes
     }
+    voided_prediction_hashes = _voided_prediction_hashes(records)
     pending = [
         record for record in records
         if record.get("record_type") == "prediction"
         and record["content_hash"] not in settled_prediction_hashes
+        and record["content_hash"] not in voided_prediction_hashes
     ]
     if not pending:
         return {
@@ -4664,6 +4783,7 @@ def settlement_queue(records):
         if record.get("record_type") == "settlement"
         and record["content_hash"] not in invalidated_settlement_hashes
     }
+    voided_prediction_hashes = _voided_prediction_hashes(records)
     snapshots_by_prediction = {
         record["prediction_hash"]: record
         for record in records
@@ -4675,11 +4795,15 @@ def settlement_queue(records):
         if record.get("record_type") == "all_market_settlement"
     }
     items = []
+    voided_count = 0
     for prediction in records:
         if (
             prediction.get("record_type") != "prediction"
             or prediction["content_hash"] in settled_prediction_hashes
         ):
+            continue
+        if prediction["content_hash"] in voided_prediction_hashes:
+            voided_count += 1
             continue
         snapshot = snapshots_by_prediction.get(prediction["content_hash"])
         if snapshot is None:
@@ -4705,7 +4829,11 @@ def settlement_queue(records):
             "settlement_action": "official_result_required",
         })
     items.sort(key=lambda item: (item["kickoff_at"], item["prediction_hash"]))
-    return {"pending_predictions": len(items), "items": items}
+    return {
+        "pending_predictions": len(items),
+        "voided_count": voided_count,
+        "items": items,
+    }
 
 
 def report(ledger_path):
@@ -4898,6 +5026,22 @@ def _build_parser():
         help="list frozen predictions waiting for a traceable official result",
     )
     settlement_queue_parser.add_argument("ledger_path")
+
+    void_prediction_parser = commands.add_parser(
+        "void-prediction",
+        help="void one frozen primary prediction that has no settlement record",
+    )
+    void_prediction_parser.add_argument("--match-id", required=True)
+    void_prediction_parser.add_argument("--kickoff", required=True)
+    void_prediction_parser.add_argument(
+        "--reason-code", default="official_result_unavailable"
+    )
+    void_prediction_parser.add_argument("--reason", required=True)
+    void_prediction_parser.add_argument(
+        "--ledger",
+        default="outputs/tai_cai_tracker/data/paper_ledger.jsonl",
+        help="path to paper_ledger.jsonl",
+    )
 
     sporttery_scan_parser = commands.add_parser(
         "sporttery-scan",
@@ -5760,6 +5904,21 @@ def main(argv=None):
                 ensure_ascii=False,
                 sort_keys=True,
             ))
+        elif arguments.command == "void-prediction":
+            summary = void_unsettled_prediction(
+                arguments.ledger,
+                arguments.match_id,
+                arguments.kickoff,
+                arguments.reason,
+                arguments.reason_code,
+            )
+            verb = "已作废，无需重复" if summary["status"] == "already_voided" else "已作废"
+            print(
+                f"{verb}：{summary['match_id']} @ {summary['kickoff_at']}"
+                f"（{summary['reason_code']}: {summary['reason']}）"
+            )
+            print(f"待结算剩余 {summary['pending_remaining']} 条。")
+            print(json.dumps(summary, ensure_ascii=False, sort_keys=True))
         elif arguments.command == "resolve-links":
             resolved = resolve_links(
                 arguments.input_path,
