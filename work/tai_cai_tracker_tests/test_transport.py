@@ -226,8 +226,8 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(sleep.call_count, 1)
         self.assertAlmostEqual(sleep.call_args.args[0], 0.2, places=6)
 
-    def test_public_requests_serialize_and_pace_only_the_433_domain(self):
+    def test_public_requests_pace_the_433_and_fotmob_domains(self):
         from outputs.tai_cai_tracker.transport import _PUBLIC_REQUESTS
 
         self.assertEqual(_PUBLIC_REQUESTS._domain_limits["www.433.cool"], 1)
-        self.assertEqual(_PUBLIC_REQUESTS._min_intervals, {"www.433.cool": 0.2})
+        self.assertEqual(_PUBLIC_REQUESTS._min_intervals, {"www.433.cool": 0.2, "www.fotmob.com": 0.5})

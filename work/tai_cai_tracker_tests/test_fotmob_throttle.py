@@ -39,7 +39,7 @@ class FotMobRetryTests(unittest.TestCase):
         self.assertEqual(fetch.call_count, 3)
         self.assertEqual(sleep.call_count, 2)
 
-    def test_no_public_candidates_is_not_retried(self):
+    def test_no_public_candidates_is_retried_once(self):
         with patch(
             "outputs.tai_cai_tracker.fotmob._http_get",
             return_value=(json.dumps({"suggestions": []}), {}),
@@ -48,8 +48,8 @@ class FotMobRetryTests(unittest.TestCase):
                 discover_team_stats_url("Unknown FC")
 
         self.assertEqual(raised.exception.failure_code, "no_public_candidates")
-        self.assertEqual(fetch.call_count, 1)
-        self.assertEqual(sleep.call_count, 0)
+        self.assertEqual(fetch.call_count, 2)
+        self.assertEqual(sleep.call_count, 1)
 
     def test_ambiguous_identity_is_not_retried(self):
         payload = json.dumps({
