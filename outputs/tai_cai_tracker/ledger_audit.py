@@ -6,8 +6,8 @@ Never writes the ledger.
 """
 
 import json
-from collections import defaultdict
-from datetime import datetime, timedelta, timezone
+from collections import Counter, defaultdict
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from .ledger import verify_prediction_void
@@ -15,6 +15,11 @@ from .ledger import verify_prediction_void
 DEFAULT_AUDIT_LOG_PATH = (
     Path(__file__).resolve().parents[2] / "work" / "logs" / "ledger-audit.jsonl"
 )
+
+# Primary predictions before this date predate the one-primary-per-match guard.
+# kickoff_at is ISO, so date strings compare lexically.
+HISTORICAL_PRIMARY_CUTOFF = "2026-09-20"
+CN_TZ = timezone(timedelta(hours=8))
 
 
 def _read_jsonl(path):
@@ -88,7 +93,7 @@ def _run_counts(entry):
     return eligible, frozen
 
 
-def _window_gaps(predictions, scheduler_path, today=None):
+def _window_gaps(predictions, scheduler_path, today=None, window_days=30):
     if scheduler_path is None:
         return {"dates": [], "gaps": [], "count": 0}
     runs = [
@@ -110,19 +115,72 @@ def _window_gaps(predictions, scheduler_path, today=None):
     # Today's run is still in progress, so it is not a gap yet.
     if today is not None:
         dates = [date for date in dates if date < today]
+        cutoff = (
+            date.fromisoformat(today) - timedelta(days=window_days)
+        ).isoformat()
+        # Only the report window counts; older gaps stay out of this report.
+        dates = [date for date in dates if date >= cutoff]
     gaps = []
-    for date in dates:
-        day_runs = [entry for entry in runs if entry["timestamp"][:10] == date]
+    for gap_date in dates:
+        day_runs = [entry for entry in runs if entry["timestamp"][:10] == gap_date]
         counts = [_run_counts(entry) for entry in day_runs]
-        gaps.append(
-            {
-                "date": date,
-                "prematch_runs": len(day_runs),
-                "eligible_total": sum(item[0] for item in counts),
-                "frozen_total": sum(item[1] for item in counts),
-            }
-        )
+        gap = {
+            "date": gap_date,
+            "prematch_runs": len(day_runs),
+            "eligible_total": sum(item[0] for item in counts),
+            "frozen_total": sum(item[1] for item in counts),
+        }
+        top_reason = _top_block_reason(day_runs)
+        if top_reason is not None:
+            gap["top_reason"] = top_reason
+        gaps.append(gap)
     return {"dates": dates, "gaps": gaps, "count": len(dates)}
+
+
+def _top_block_reason(day_runs):
+    """Most frequent blocked reason in one day's scheduler output, if any."""
+    reasons = Counter()
+    for entry in day_runs:
+        outputs = entry.get("output")
+        if isinstance(outputs, (str, dict)):
+            outputs = [outputs]
+        if not isinstance(outputs, list):
+            continue
+        for raw_output in outputs:
+            if isinstance(raw_output, str):
+                try:
+                    raw_output = json.loads(raw_output)
+                except json.JSONDecodeError:
+                    continue
+            if not isinstance(raw_output, dict):
+                continue
+            items = raw_output.get("items")
+            if not isinstance(items, list):
+                continue
+            for item in items:
+                if not isinstance(item, dict) or item.get("status") != "blocked":
+                    continue
+                for reason in item.get("reasons") or []:
+                    if isinstance(reason, str):
+                        reasons[reason] += 1
+    return reasons.most_common(1)[0][0] if reasons else None
+
+
+def _first_seen_at(items):
+    """Earliest match time: kickoff_at, with captured_at only as a fallback.
+
+    A duplicate group is keyed on kickoff_at, so it is the match time that
+    decides whether the group predates the one-primary-per-match guard.
+    captured_at is only used when a record has no usable kickoff_at.
+    """
+    values = []
+    for item in items:
+        value = item.get("kickoff_at")
+        if not isinstance(value, str) or len(value) < 10:
+            value = item.get("captured_at")
+        if isinstance(value, str) and len(value) >= 10:
+            values.append(value)
+    return min(values) if values else None
 
 
 def _duplicate_primary(predictions):
@@ -136,10 +194,14 @@ def _duplicate_primary(predictions):
     for (match_id, kickoff_at), items in groups.items():
         if len(items) < 2:
             continue
+        first_seen = _first_seen_at(items)
         duplicates.append(
             {
                 "match_id": match_id,
                 "kickoff_at": kickoff_at,
+                "first_seen_at": first_seen,
+                "is_historical": isinstance(first_seen, str)
+                and first_seen[:10] < HISTORICAL_PRIMARY_CUTOFF,
                 "count": len(items),
                 "content_hashes": [
                     str(item.get("content_hash", ""))[:8] for item in items
@@ -183,6 +245,7 @@ def _stale_pending(predictions, settled_hashes, now, days, voided_hashes=frozens
     cutoff = now - timedelta(days=days)
     items = []
     voided_skipped = 0
+    invalid_time = 0
     for prediction in predictions:
         content_hash = prediction.get("content_hash")
         if not content_hash:
@@ -193,10 +256,13 @@ def _stale_pending(predictions, settled_hashes, now, days, voided_hashes=frozens
         if content_hash in settled_hashes:
             continue
         kickoff = _parse_dt(prediction.get("kickoff_at"))
-        if kickoff is None or kickoff >= cutoff:
+        if kickoff is None:
+            invalid_time += 1
             continue
         if kickoff.tzinfo is None:
-            kickoff = kickoff.replace(tzinfo=now.tzinfo)
+            kickoff = kickoff.replace(tzinfo=CN_TZ)
+        if kickoff >= cutoff:
+            continue
         item = {
             "match_id": prediction.get("match_id"),
             "kickoff_at": prediction.get("kickoff_at"),
@@ -214,14 +280,19 @@ def _stale_pending(predictions, settled_hashes, now, days, voided_hashes=frozens
         "items": items,
         "count": len(items),
         "voided_skipped": voided_skipped,
+        "invalid_time": invalid_time,
         "invalid_void": invalid_void,
     }
 
 
-def ledger_audit(ledger_path, scheduler_path=None, days=30, now=None):
+def ledger_audit(ledger_path, scheduler_path=None, days=30, now=None, window_days=None):
     """Run the three ledger health checks and return a JSON-ready summary."""
     if not isinstance(days, int) or isinstance(days, bool) or days <= 0:
         raise ValueError("days must be a positive integer")
+    if window_days is not None and (
+        not isinstance(window_days, int) or isinstance(window_days, bool) or window_days <= 0
+    ):
+        raise ValueError("window_days must be a positive integer")
     now = now or datetime.now(timezone.utc).astimezone()
     if not isinstance(now, datetime) or now.tzinfo is None:
         raise ValueError("now must be a timezone-aware datetime")
@@ -237,7 +308,12 @@ def ledger_audit(ledger_path, scheduler_path=None, days=30, now=None):
     }
     voided_hashes, invalid_void = _voided_hashes(records)
 
-    gaps = _window_gaps(predictions, scheduler_path, now.astimezone().date().isoformat())
+    gaps = _window_gaps(
+        predictions,
+        scheduler_path,
+        now.astimezone().date().isoformat(),
+        window_days if window_days is not None else days,
+    )
     duplicates = _duplicate_primary(predictions)
     stale = _stale_pending(predictions, settled_hashes, now, days, voided_hashes, invalid_void)
 
@@ -250,6 +326,12 @@ def ledger_audit(ledger_path, scheduler_path=None, days=30, now=None):
         "counts": {
             "window_gaps": gaps["count"],
             "duplicate_primary": duplicates["count"],
+            "duplicate_primary_historical": sum(
+                1 for group in duplicates["groups"] if group["is_historical"]
+            ),
+            "duplicate_primary_recent": sum(
+                1 for group in duplicates["groups"] if not group["is_historical"]
+            ),
             "stale_pending": stale["count"],
         },
     }
@@ -260,24 +342,39 @@ def format_ledger_audit(summary):
     lines = [f"空窗日期 ({summary['window_gaps']['count']} 天)"]
     gaps = summary["window_gaps"]["gaps"]
     if gaps:
-        lines += [
-            f"  {gap['date']}  prematch {gap['prematch_runs']} 轮  "
-            f"可采 {gap['eligible_total']} 场  冻结 {gap['frozen_total']} 场"
-            for gap in gaps
-        ]
+        rendered = []
+        for gap in gaps:
+            line = (
+                f"  {gap['date']}  prematch {gap['prematch_runs']} 轮  "
+                f"可采 {gap['eligible_total']} 场  冻结 {gap['frozen_total']} 场"
+            )
+            if gap.get("top_reason"):
+                line += f"  主因 {gap['top_reason']}"
+            rendered.append(line)
+        lines += rendered
     else:
         lines.append("  (无)")
-    lines.append(f"重复 primary ({summary['duplicate_primary']['count']} 组)")
+    counts = summary.get("counts") or {}
+    lines.append(
+        f"重复 primary {summary['duplicate_primary']['count']} 组"
+        f"（历史遗留 {counts.get('duplicate_primary_historical', 0)}、"
+        f"近期新增 {counts.get('duplicate_primary_recent', 0)}）"
+    )
     groups = summary["duplicate_primary"]["groups"]
     if groups:
         for group in groups:
+            historical = "  (历史)" if group.get("is_historical", False) else ""
             lines.append(
                 f"  {group['match_id']} @ {group['kickoff_at']} ×{group['count']}  "
                 + ", ".join(group["content_hashes"])
+                + historical
             )
     else:
         lines.append("  (无)")
     lines.append(f"超期未结算 ({summary['stale_pending']['count']} 条)")
+    stale = summary.get("stale_pending") or {}
+    if stale.get("invalid_time"):
+        lines.append(f"  时间无效 {stale['invalid_time']} 条（kickoff_at 无法解析，未参与判断）")
     items = summary["stale_pending"]["items"]
     if items:
         for item in items:

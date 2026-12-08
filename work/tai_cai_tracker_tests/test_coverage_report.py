@@ -10,7 +10,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from outputs.tai_cai_tracker.cli import coverage_report
+from outputs.tai_cai_tracker.cli import coverage_report, format_coverage_report
 
 NOW = datetime(2026, 3, 1, 12, 0, tzinfo=timezone.utc)
 FIVE_MARKETS = ("spf", "hhad", "crs", "ttg", "hafu")
@@ -150,6 +150,51 @@ class CoverageReportTests(unittest.TestCase):
         self.assertIsInstance(parsed["freeze"]["denominator"], int)
         self.assertIsInstance(parsed["xg_coverage"]["rate"], (int, float))
         self.assertIsInstance(parsed["five_market_snapshot"]["rate"], (int, float))
+
+    def test_format_includes_ledger_audit_section(self):
+        summary = _run([], [_prematch(_ts(), [{"status": "frozen"}])])
+        text = format_coverage_report(summary)
+        self.assertIn("台账体检", text)
+        section = text.split("台账体检", 1)[1]
+        gap_line, dup_line, stale_line = [
+            line.strip() for line in section.strip().splitlines()[:3]
+        ]
+        self.assertRegex(gap_line, r"空窗 \d+ 天")
+        self.assertRegex(dup_line, r"重复 primary \d+ 组")
+        self.assertRegex(stale_line, r"超期未结算 \d+ 条")
+
+    def test_eligible_gap_days_annotated(self):
+        scheduler = [
+            {
+                "mode": "prematch",
+                "status": "completed",
+                "timestamp": _ts(2),
+                "eligible_count": 5,
+                "frozen_count": 0,
+            }
+        ]
+        summary = _run([], scheduler)
+        audit = summary["ledger_audit"]
+        self.assertEqual(audit["window_gaps"]["count"], 1)
+        self.assertEqual(audit["window_gaps"]["gaps"][0]["eligible_total"], 5)
+        text = format_coverage_report(summary)
+        self.assertIn("eligible>0 的 1 天", text)
+
+    def test_empty_ledger_audit_still_prints_zeros(self):
+        summary = _run([], [])
+        summary["ledger_audit"] = {}
+        text = format_coverage_report(summary)
+        self.assertIn("台账体检", text)
+        self.assertIn("空窗 0 天", text)
+        self.assertIn("重复 primary 0 组", text)
+        self.assertIn("超期未结算 0 条", text)
+
+    def test_old_summary_without_audit_key_is_tolerated(self):
+        summary = _run([], [])
+        del summary["ledger_audit"]
+        text = format_coverage_report(summary)
+        self.assertIn("台账体检", text)
+        self.assertIn("空窗 0 天", text)
 
     def test_pregame_no_sofascore_candidate(self):
         pregame_path = (

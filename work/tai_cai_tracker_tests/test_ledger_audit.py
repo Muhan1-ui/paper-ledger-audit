@@ -11,7 +11,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from outputs.tai_cai_tracker.ledger import _content_hash
-from outputs.tai_cai_tracker.ledger_audit import _run_counts, ledger_audit
+from outputs.tai_cai_tracker.ledger_audit import (
+    _run_counts,
+    format_ledger_audit,
+    ledger_audit,
+)
 
 NOW = datetime(2026, 3, 1, 12, 0, tzinfo=timezone.utc)
 
@@ -230,7 +234,71 @@ class LedgerAuditTests(unittest.TestCase):
         self.assertEqual(result["window_gaps"]["count"], 0)
         self.assertEqual(result["duplicate_primary"]["count"], 0)
         self.assertEqual(result["stale_pending"]["count"], 0)
-        self.assertEqual(result["counts"], {"window_gaps": 0, "duplicate_primary": 0, "stale_pending": 0})
+        self.assertEqual(result["counts"], {
+            "window_gaps": 0,
+            "duplicate_primary": 0,
+            "duplicate_primary_historical": 0,
+            "duplicate_primary_recent": 0,
+            "stale_pending": 0,
+        })
+
+    def test_duplicate_primary_before_cutoff_is_historical(self):
+        ledger = [
+            _prediction("旧201", "2026-09-13T20:00:00+08:00", "old1", role="primary"),
+            _prediction("旧201", "2026-09-13T20:00:00+08:00", "old2", role="primary"),
+        ]
+        result = _run(ledger, [])
+        group = result["duplicate_primary"]["groups"][0]
+        self.assertTrue(group["is_historical"])
+        self.assertEqual(result["counts"]["duplicate_primary_historical"], 1)
+        self.assertEqual(result["counts"]["duplicate_primary_recent"], 0)
+
+    def test_duplicate_primary_after_cutoff_is_recent(self):
+        ledger = [
+            _prediction("新201", "2026-12-01T20:00:00+08:00", "new1", role="primary"),
+            _prediction("新201", "2026-12-01T20:00:00+08:00", "new2", role="primary"),
+        ]
+        result = _run(ledger, [])
+        group = result["duplicate_primary"]["groups"][0]
+        self.assertFalse(group["is_historical"])
+        self.assertEqual(result["counts"]["duplicate_primary_historical"], 0)
+        self.assertEqual(result["counts"]["duplicate_primary_recent"], 1)
+
+    def test_text_output_splits_historical_and_recent_counts(self):
+        ledger = [
+            _prediction("旧201", "2026-09-13T20:00:00+08:00", "old1", role="primary"),
+            _prediction("旧201", "2026-09-13T20:00:00+08:00", "old2", role="primary"),
+            _prediction("新201", "2026-12-01T20:00:00+08:00", "new1", role="primary"),
+            _prediction("新201", "2026-12-01T20:00:00+08:00", "new2", role="primary"),
+        ]
+        text = format_ledger_audit(_run(ledger, []))
+        self.assertIn("重复 primary 2 组（历史遗留 1、近期新增 1）", text)
+        self.assertIn("旧201 @ 2026-09-13T20:00:00+08:00", text)
+        self.assertIn("(历史)", text)
+
+    def test_text_output_accepts_old_format_summary_without_new_keys(self):
+        # A pre-upgrade summary: counts lacks the two split keys, groups lack
+        # is_historical. format_ledger_audit must not raise a KeyError.
+        old_summary = {
+            "generated_at": "2026-09-21T00:00:00+08:00",
+            "checked_days": 30,
+            "window_gaps": {"dates": [], "gaps": [], "count": 0},
+            "duplicate_primary": {
+                "count": 1,
+                "groups": [
+                    {
+                        "match_id": "旧201",
+                        "kickoff_at": "2026-09-13T20:00:00+08:00",
+                        "count": 2,
+                        "content_hashes": ["old1", "old2"],
+                    }
+                ],
+            },
+            "stale_pending": {"items": [], "count": 0},
+            "counts": {"window_gaps": 0, "duplicate_primary": 1, "stale_pending": 0},
+        }
+        text = format_ledger_audit(old_summary)
+        self.assertIn("重复 primary", text)
 
 
 if __name__ == "__main__":

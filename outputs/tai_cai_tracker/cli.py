@@ -6,6 +6,7 @@ import json
 import os
 import re
 import sys
+import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -43,6 +44,7 @@ from .ledger import (
     void_prediction,
     _parse_timestamp,
 )
+from .atomicio import _atomic_write_text
 from .ledger_audit import ledger_audit, format_ledger_audit, append_audit_log
 from .fotmob import (
     FOTMOB_SEARCH_ALIASES,
@@ -62,7 +64,7 @@ from .daily_slip import (
 )
 from .model import blend_probabilities, normalize_fixed_prizes, poisson_score_matrix
 from .markets import derive_official_markets, select_top_option
-from .football433 import collect_433, discover_433_detail_urls
+from .football433 import collect_433, discover_433_detail_url, discover_433_detail_urls
 from .pregame import (
     DEFAULT_SOURCE_ALIAS_REGISTRY_PATH,
     DEFAULT_SOURCE_LINK_REGISTRY_PATH,
@@ -208,22 +210,17 @@ def _load_historical_fotmob_prewarm_progress(progress_path):
 
 
 def _write_historical_fotmob_prewarm_progress(progress_path, payload):
-    path = Path(progress_path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(
+    _atomic_write_text(
+        Path(progress_path),
         json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n",
-        encoding="utf-8",
     )
-    temporary.replace(path)
 
 
 def _write_json_atomically(path, payload):
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8")
-    temporary.replace(path)
+    _atomic_write_text(
+        Path(path),
+        json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n",
+    )
 
 
 def _historical_fotmob_official_reference(match, scan_date, official_result_url):
@@ -1204,11 +1201,14 @@ def _official_market_inputs(payload, prediction, require_complete=False):
             raise ValueError(f"official market {code} published_at must be before kickoff")
         if not _is_http_url(entry["official_source_url"]):
             raise ValueError(f"official market {code} source URL is invalid")
+        fixed_prizes = entry.get("fixed_prizes")
+        if fixed_prizes is None:
+            raise ValueError(f"official market {code} is missing fixed_prizes")
         market_inputs[code] = {
             "status": "frozen",
             "published_at": published_at,
             "official_source_url": entry["official_source_url"],
-            "fixed_prizes": _prize_mapping(entry["fixed_prizes"], options, f"official market {code} prizes"),
+            "fixed_prizes": _prize_mapping(fixed_prizes, options, f"official market {code} prizes"),
         }
         if code == "hhad":
             handicap = _decimal(entry["home_handicap"], "home handicap")
@@ -1618,12 +1618,15 @@ def _automatic_freeze_stage(
     xgscore_away_team=None,
     source_link_registry_path=DEFAULT_SOURCE_LINK_REGISTRY_PATH,
     source_alias_registry_path=DEFAULT_SOURCE_ALIAS_REGISTRY_PATH,
+    european_odds_reason=None,
 ):
     """Collect one eligible fixture without writing until every record validates."""
     bundle_kwargs = {
         "schedule_match": match,
         "allow_433_discovery": False,
     }
+    if european_odds_reason is not None:
+        bundle_kwargs["european_odds_reason"] = european_odds_reason
     if understat_xg is not None:
         bundle_kwargs["understat_xg"] = understat_xg
     if xgscore_url is not None:
@@ -2034,6 +2037,10 @@ def _prefetch_understat_batch_xg(
     }
 
 
+BATCH_FALLBACK_MAX_MATCHES = 8
+BATCH_FALLBACK_SLEEP_SECONDS = 2
+
+
 def _resolve_433_source_links(matches, source_link_registry_path):
     """Use exact cached identities first, then discover and retain new strict matches."""
     resolved = {}
@@ -2080,14 +2087,60 @@ def _resolve_433_source_links(matches, source_link_registry_path):
                 discovery["source_link_origin"] = "fresh_discovery"
             resolved[match_id] = discovery
 
+        # Limited single-match retry for batch failures: the batch path reuses one
+        # list scan, so a strict name mismatch can be transient; a per-match search
+        # re-reads the list. Bounded to avoid hammering 433.
+        fallback_candidates = [
+            match for match in unresolved
+            if resolved.get(str(match["match_id"]), {}).get("status") == "unavailable"
+        ][:BATCH_FALLBACK_MAX_MATCHES]
+        for attempt_index, match in enumerate(fallback_candidates):
+            if attempt_index:
+                time.sleep(BATCH_FALLBACK_SLEEP_SECONDS)
+            match_id = str(match["match_id"])
+            try:
+                source_url = discover_433_detail_url(
+                    match["home_team"],
+                    match["away_team"],
+                    match["kickoff_at"],
+                )
+            except Exception as error:  # noqa: BLE001 - one bad match must not sink the round
+                batch_reason = resolved.get(match_id, {}).get("reason")
+                single_reason = f"{type(error).__name__}: {str(error)[:120]}"
+                resolved[match_id] = {
+                    "status": "unavailable",
+                    "reason": f"batch: {batch_reason} | single: {single_reason}",
+                }
+                continue
+            resolved[match_id] = {
+                "status": "resolved",
+                "source_url": source_url,
+                "source_link_origin": "single_fallback",
+            }
+            try:
+                record_source_links(
+                    source_link_registry_path,
+                    match,
+                    {"european_433_url": source_url},
+                )
+            except (OSError, TypeError, ValueError):
+                pass
+
     fresh_discovery_count = sum(
         item.get("source_link_origin") == "fresh_discovery"
+        for item in resolved.values()
+    )
+    single_fallback_count = sum(
+        item.get("source_link_origin") == "single_fallback"
         for item in resolved.values()
     )
     return resolved, {
         "source_link_cache_hit_count": cache_hit_count,
         "source_link_fresh_discovery_count": fresh_discovery_count,
-        "source_link_unresolved_count": len(matches) - cache_hit_count - fresh_discovery_count,
+        "source_link_single_fallback_count": single_fallback_count,
+        "source_link_unresolved_count": (
+            len(matches) - cache_hit_count - fresh_discovery_count - single_fallback_count
+        ),
     }
 
 
@@ -3908,6 +3961,7 @@ def _schedule_driven_freeze(
                 batch_xgscore.get(str(match["match_id"]), {}).get("xgscore_away_team"),
                 source_link_registry_path,
                 source_alias_registry_path,
+                batch_433.get(str(match["match_id"]), {}).get("reason"),
             )
             for match in eligible
         ]
@@ -4286,6 +4340,9 @@ def coverage_report(
     status_counts, block_items, block_reasons, source_success, source_failure = (
         _coverage_from_scheduler(_read_jsonl_lenient(scheduler_log_path), start, now)
     )
+    ledger_audit_summary = ledger_audit(
+        ledger_path, scheduler_path=scheduler_log_path, days=days, now=now
+    )
 
     frozen = status_counts.get("frozen", 0)
     blocked = status_counts.get("blocked", 0)
@@ -4359,6 +4416,7 @@ def coverage_report(
             {"reason": reason, "count": count}
             for reason, count in block_reasons.most_common(5)
         ],
+        "ledger_audit": ledger_audit_summary,
     }
 
     log_path = Path(output_path)
@@ -4414,6 +4472,55 @@ def format_coverage_report(summary):
             lines.append(f"  {index}. {item['reason']}  {item['count']} 次")
     else:
         lines.append("  (无)")
+
+    audit = summary.get("ledger_audit") or {}
+    gaps = audit.get("window_gaps") or {}
+    dup = audit.get("duplicate_primary") or {}
+    stale = audit.get("stale_pending") or {}
+
+    gap_count = gaps.get("count", 0) or 0
+    gap_list = gaps.get("gaps") or []
+    gap_dates = [gap.get("date") for gap in gap_list if gap.get("date")]
+    eligible_gaps = [
+        gap for gap in gap_list if (gap.get("eligible_total") or 0) > 0
+    ]
+    gap_line = f"空窗 {gap_count} 天"
+    if gap_dates:
+        shown = ", ".join(gap_dates[:5])
+        if len(gap_dates) > 5:
+            shown += " 等"
+        gap_line += f"（{shown}）"
+    gap_line += f"  其中 eligible>0 的 {len(eligible_gaps)} 天（需人工确认"
+    if eligible_gaps:
+        details = []
+        for gap in eligible_gaps:
+            detail = gap.get("date", "")
+            if gap.get("top_reason"):
+                detail += f" 主因={gap['top_reason']}"
+            details.append(detail)
+        gap_line += "：" + "；".join(details)
+    gap_line += "）"
+
+    dup_count = dup.get("count", 0) or 0
+    dup_groups = dup.get("groups") or []
+    audit_counts = audit.get("counts") or {}
+    dup_line = (
+        f"重复 primary {dup_count} 组"
+        f"（历史遗留 {audit_counts.get('duplicate_primary_historical', 0)}、"
+        f"近期新增 {audit_counts.get('duplicate_primary_recent', 0)}）"
+    )
+    if dup_groups:
+        dup_line += "（" + ", ".join(
+            f"{group.get('match_id')}@{group.get('kickoff_at')}"
+            + ("(历史)" if group.get("is_historical") else "")
+            for group in dup_groups[:3]
+        ) + "）"
+
+    stale_count = stale.get("count", 0) or 0
+    voided_skipped = stale.get("voided_skipped", 0) or 0
+    stale_line = f"超期未结算 {stale_count} 条（已作废 {voided_skipped} 条已跳过）"
+
+    lines += ["台账体检", f"  {gap_line}", f"  {dup_line}", f"  {stale_line}"]
     return "\n".join(lines)
 
 
