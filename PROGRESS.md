@@ -170,3 +170,24 @@ PowerShell 下加 `$env:PYTHONIOENCODING="utf-8"` 避免中文乱码。
 2. 但要先补 **CLV 字段**——现在完全没跟踪，而这是唯一能提前验证 edge 的指标
 3. 去水方式换 power devig 后重算一遍历史 edge，看注单池变化
 4. **不再往模型上加特征**：50% 命中率说明纯模型没有信息量，加特征只会拟合噪声
+
+## 2026-12-08 第二轮：A/B 评审整改（Codex A 13 条 + B 4 条）
+
+- 评审共 17 条：采纳 10、驳回 2（作废阻断结算＝用户拍板语义；paper_bets 结算不同步＝运行时数据）、边缘暂不修 2（同键多行、映射变更挂旧 fixture_id）、判 pre-existing 1（注册表写入 except pass）、out-of-scope 1。
+- 自查出 3 条是我方补丁引入的：benchmark.py 缺 `_atomic_write_text` import（全量 2 ERROR）；433 单场回退让失败形态从"整场跳过"恶化为"整场炸掉"（pregame.py:1013 未包异常，xGscore 兜底走不到）；patch 生成时误把 data/ 框进去。
+- 提交 4 个（未 push）：bb4c42c 原子写、72e059a xg-atomic、ff1dfb1 pregame 433 兜底、c03fe66 ledger-audit+433 回退+fixed_prizes。
+- 全量：626 例 OK / 331.307s（work/logs/full-suite-1208c.log）。
+- 运行时数据（data/paper_ledger.jsonl 等）仍未提交，按既有约定不入库。
+- 待办 P2：① paper_bets 与主台账结算状态不同步（周一005、周一002）；② 自动冻结记录出现 season:"source_not_exposed"，不符 AGENTS.md 证据规则。
+- 待验：12-09 08:00/09:00 三个推送任务与 XGAtomic（PT2H）的自动送达；联赛日补分层探针；原子表消费方等数据量够再上。
+
+## 2026-12-08 晚：xG 数据源重建（PitchAPI）+ 赛程身份对齐
+
+- 数据源诊断：433 自 12-04 起不再提供皇冠赔率（站点侧变化，非代码改动，git 窗口内无提交）；快照缺失是官方未开售五玩法；xG 结构性缺口（Understat 关停 / xGscore 改版 / FotMob 需 7892 代理）。
+- 新数据源 PitchAPI（api.pitchapi.dev，key= PITCHAPI_KEY 存 `C:/Users/User/taicai-daily/.env.local`，免费 15000 次/天、77 联赛含欧冠/欧罗巴/欧协联，`/v1/matches/{id}/stats` 的 `expected_goals` 为真实 xG）。已实测：接口会间歇返回 200+空 body，必须当失败重试。
+- 新增 `outputs/tai_cai_tracker/pitchapi_xg.py`：联赛/球队 xG 强度表（`build`/`status` 子命令，逐场落盘、缺失记 missing 不当 0）。
+- 新增 `outputs/tai_cai_tracker/fixture_identity.py`：体彩赛程→PitchAPI fixture 身份对齐。三键（联赛+开赛时间±30min+队名）+ 离线中英字典 `football-team-names-zh`（MIT，数据源球小策）+ 首字母/包含规则 + 人工覆盖表 `data/team_alias_overrides.json`。联赛池缓存 30 分钟 TTL，失败回退 stale。
+- 实测 2026-12-09：真正待开赛 7 场，**resolved 7/7 = 100%**，confidence 全 1.00；冷跑 23.9s、热跑 0.56s。
+- 测试：test_pitchapi_xg 5 例、test_fixture_identity 23 例全绿（均未联网）。
+- **未提交**：新增模块与测试、requirements 里的 football-team-names-zh、.gitignore 两条；待跑全量 + Codex A/B 评审后再拆提交。
+- 下一步：①建全联赛强度表；②赛前 xG → Poisson → 独立概率；③拿已结算 100 场回测，与 market_baseline 比 Brier（压不过就不做）。
