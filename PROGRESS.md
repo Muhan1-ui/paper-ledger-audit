@@ -191,3 +191,16 @@ PowerShell 下加 `$env:PYTHONIOENCODING="utf-8"` 避免中文乱码。
 - 测试：test_pitchapi_xg 5 例、test_fixture_identity 23 例全绿（均未联网）。
 - **未提交**：新增模块与测试、requirements 里的 football-team-names-zh、.gitignore 两条；待跑全量 + Codex A/B 评审后再拆提交。
 - 下一步：①建全联赛强度表；②赛前 xG → Poisson → 独立概率；③拿已结算 100 场回测，与 market_baseline 比 Brier（压不过就不做）。
+
+## 2026-12-09 xG 阶段四：数据源重建结论（负结果）
+
+- 旧三源全断：Understat 整站关停（首页 "We will come back soon"），xGscore 改版为资讯站，FotMob 只有赛季累计。
+- 现用 PitchAPI `/v1/matches/{id}/stats` 的 `expected_goals`；免费档 15000 次/天，77 联赛全免费。
+- 证据 1022 场（work/xg_match_evidence.jsonl，运行时）；统计缓存 1088 条；联赛列表 9/10（欧罗巴 `Remote end closed`）。
+- 回测 `--days 60`：已结算 n=113，成功定价 87（77%），unmapped 17，unpriced 9，invalid_outcome 0。
+- Brier（配对 87 场）：xG 模型 0.6524 / 台账市场去水 0.6096 / 官方奖金反推 0.6249；模型命中率 51.7%。
+- 权重扫描 0→1：Brier 0.6096 / 0.6149 / 0.6198 / 0.6238 / 0.6284 / 0.6363 / 0.6524，单调变差。
+- 去掉未来数据泄漏后数字不变（说明结论不是泄漏造成）。
+- 结论：xG 不接 EV、不接选场、不改预测链路；只用于 `annotate`（复盘）与 `upcoming`（推送上下文）。
+- 已实现：`xg_model.py` 的 `backtest` / `annotate` / `upcoming`；`predict` 子命令已删除，任何 CLI 都不再输出 1X2 概率。
+- 复盘实测：`n_settled=57 annotated=50 unmapped=7 missing_xg=0`；四类 verdict（过程胶着 / 结果与过程一致 / 过程占优未取胜 / 结果与过程相反）；句子样例：`实际 0:0（平），xG 0.9 : 1.5——客队过程占优未取胜`。
