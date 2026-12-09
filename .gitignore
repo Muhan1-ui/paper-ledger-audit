@@ -79,6 +79,15 @@ work/logs/*.log
 work/logs/*task-backup-*.xml
 # PitchAPI 球队 xG 强度表产物
 work/xg_team_strength.json
+# PitchAPI 逐场 xG 证据（回测/滚动强度用）
+work/xg_match_evidence.jsonl
+# PitchAPI 逐场 stats 缓存（断点续跑运行时产物）
+work/pitchapi_stats_cache.json
+# 联赛排程缓存（30 分钟 TTL 运行时产物）
+work/xg_league_cache.json
+# 复盘注解与未开赛上下文（运行时产物，由 annotate/upcoming 生成）
+work/xg_annotations.json
+work/xg_upcoming.json
 # 赛程身份对齐产物
 work/pitchapi_identity.json
 # 联赛池缓存（30 分钟 TTL 的运行时产物）

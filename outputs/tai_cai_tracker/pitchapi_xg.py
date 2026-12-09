@@ -16,7 +16,7 @@ import math
 import os
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, build_opener
@@ -27,10 +27,17 @@ BASE_URL = "https://api.pitchapi.dev"
 ENV_FILE = "C:/Users/User/taicai-daily/.env.local"
 MAX_RETRIES = 5
 LEDGER_PATH = "outputs/tai_cai_tracker/data/paper_ledger.jsonl"
+STATS_CACHE_PATH = "work/pitchapi_stats_cache.json"
+LEAGUE_CACHE_PATH = "work/xg_league_cache.json"
+CACHE_STATES = ("ok", "no_xg", "invalid")
 
 # Process-local counters so a build can report real request count and quota.
 _REQUEST_COUNT = 0
 _LAST_QUOTA = {}
+_STATS_FETCH_COUNT = 0
+_STATS_CACHE_HIT_COUNT = 0
+_LEAGUE_FETCH_COUNT = 0
+_LEAGUE_CACHE_HIT_COUNT = 0
 
 
 class _EmptyPayload(Exception):
@@ -199,6 +206,77 @@ def _to_float(value):
     return result
 
 
+def _load_stats_cache(path):
+    """Read the per-match stats cache; a missing/corrupt file starts empty."""
+    try:
+        with open(path, encoding="utf-8") as handle:
+            document = json.load(handle)
+    except (FileNotFoundError, ValueError, OSError):
+        return {"entries": {}}
+    entries = document.get("entries") if isinstance(document, dict) else None
+    if not isinstance(entries, dict):
+        return {"entries": {}}
+    return {"entries": entries}
+
+
+def _save_stats_cache(path, document):
+    """Atomically persist the whole cache; called after every fetched match."""
+    _atomic_write_text(
+        path, json.dumps(document, ensure_ascii=False, indent=2) + "\n"
+    )
+
+
+def _load_league_cache(path):
+    """Read the league schedule cache; a missing/corrupt file starts empty."""
+    try:
+        with open(path, encoding="utf-8") as handle:
+            document = json.load(handle)
+    except (FileNotFoundError, ValueError, OSError):
+        return {"entries": {}}
+    entries = document.get("entries") if isinstance(document, dict) else None
+    if not isinstance(entries, dict):
+        return {"entries": {}}
+    return {"entries": entries}
+
+
+def _save_league_cache(path, document):
+    """Atomically persist the league schedule cache."""
+    _atomic_write_text(
+        path, json.dumps(document, ensure_ascii=False, indent=2) + "\n"
+    )
+
+
+def _cached_league(entry, max_age_minutes):
+    """Return (name, matches) for a fresh cache entry, else None."""
+    if not isinstance(entry, dict):
+        return None
+    fetched_at = _parse_kickoff(entry.get("fetched_at"))
+    if fetched_at is None:
+        return None
+    if datetime.now(timezone.utc) - fetched_at > timedelta(minutes=max_age_minutes):
+        return None
+    matches = entry.get("matches")
+    if not isinstance(matches, list):
+        return None
+    return entry.get("name"), matches
+
+
+def _cached_xg(entry):
+    """Return (status, home_xg, away_xg) for a usable cache entry, else None."""
+    if not isinstance(entry, dict):
+        return None
+    status = entry.get("status")
+    if status not in CACHE_STATES:
+        return None
+    if status == "ok":
+        home_xg = _to_float(entry.get("home_xg"))
+        away_xg = _to_float(entry.get("away_xg"))
+        if home_xg is None or away_xg is None:
+            return None
+        return status, home_xg, away_xg
+    return status, None, None
+
+
 def match_team_xg(match_id, api_key=None, opener=None):
     """Home/away xG from the All period only; missing values stay None.
 
@@ -260,25 +338,94 @@ def _round_row(row):
     return result
 
 
-def build_strength(league_ids, season, out_path, api_key=None, limit=None, opener=None):
-    """Aggregate finished-match xG per team and write the strength JSON."""
+def _load_evidence(path):
+    """Read an existing evidence JSONL into {match_id: row}; bad lines are skipped."""
+    rows = {}
+    try:
+        with open(path, encoding="utf-8") as handle:
+            for line in handle:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                match_id = row.get("match_id") if isinstance(row, dict) else None
+                if match_id:
+                    rows[str(match_id)] = row
+    except FileNotFoundError:
+        pass
+    return rows
+
+
+def _evidence_sort_key(row):
+    """Ascending by kickoff_utc; unparseable kickoffs sort first."""
+    return _parse_kickoff(row.get("kickoff_utc")) or datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+def build_strength(league_ids, season, out_path, api_key=None, limit=None, opener=None,
+                   cache_path=STATS_CACHE_PATH, refresh_stats=False, evidence_out=None,
+                   league_cache_path=None, max_age_minutes=360, refresh_leagues=False,
+                   offline=False):
+    """Aggregate finished-match xG per team and write the strength JSON.
+
+    Per-match xG is memoised in ``cache_path``: a usable entry (ok/no_xg/invalid)
+    skips the stats request entirely, and each fetched match is written back at
+    once so an interrupted long run resumes from where it stopped. The league
+    schedule list is memoised in ``league_cache_path`` for ``max_age_minutes``.
+    ``offline`` sends no stats requests at all and leaves cache-missing matches
+    uncounted (reported as ``stats_missing_offline``).
+    """
+    global _STATS_FETCH_COUNT, _STATS_CACHE_HIT_COUNT
+    global _LEAGUE_FETCH_COUNT, _LEAGUE_CACHE_HIT_COUNT
     _reject_ledger_out(out_path)
+    if league_cache_path is None:
+        league_cache_path = os.path.join(
+            os.path.dirname(cache_path) or ".", os.path.basename(LEAGUE_CACHE_PATH)
+        )
+    cache = _load_stats_cache(cache_path)
+    league_cache = _load_league_cache(league_cache_path)
     teams = {}
     leagues_meta = {}
+    stats_missing_offline = 0
+    # Pre-read evidence so appended rows are deduped by match_id across runs.
+    if evidence_out:
+        merged_evidence = _load_evidence(evidence_out)
+        evidence_seen = set(merged_evidence)
+    else:
+        merged_evidence = {}
+        evidence_seen = set()
     for league_id in league_ids:
         request_start = _REQUEST_COUNT
-        try:
-            data = _league_payload(league_id, season, "all", api_key, opener)
-        except (ValueError, OSError) as error:
-            print(f"league {league_id} failed: {error}", file=sys.stderr)
-            leagues_meta[league_id] = {
-                "name": league_id, "status": "failed", "error": str(error),
-                "finished": 0, "with_xg": 0, "missing_xg": 0,
-                "invalid_rows": 0, "requests": _REQUEST_COUNT - request_start,
+        cache_key = f"{league_id}|{season}"
+        cached_league = None if refresh_leagues else _cached_league(
+            league_cache["entries"].get(cache_key), max_age_minutes
+        )
+        if cached_league is not None:
+            _LEAGUE_CACHE_HIT_COUNT += 1
+            league_name, matches = cached_league
+            league_name = league_name or league_id
+        else:
+            _LEAGUE_FETCH_COUNT += 1
+            try:
+                data = _league_payload(league_id, season, "all", api_key, opener)
+            except (ValueError, OSError) as error:
+                print(f"league {league_id} failed: {error}", file=sys.stderr)
+                leagues_meta[league_id] = {
+                    "name": league_id, "status": "failed", "error": str(error),
+                    "finished": 0, "with_xg": 0, "missing_xg": 0,
+                    "invalid_rows": 0, "requests": _REQUEST_COUNT - request_start,
+                }
+                continue
+            matches = data.get("matches") or []
+            league_name = (data.get("league") or {}).get("name") or league_id
+            league_cache["entries"][cache_key] = {
+                "fetched_at": datetime.now(timezone.utc).isoformat(),
+                "name": league_name,
+                "matches": matches,
             }
-            continue
-        matches = data.get("matches") or []
-        league_name = (data.get("league") or {}).get("name") or league_id
+            _save_league_cache(league_cache_path, league_cache)
         finished = [m for m in matches if str(m.get("status")).lower() == "finished"]
         if limit is not None:
             finished = finished[:limit]
@@ -296,17 +443,62 @@ def build_strength(league_ids, season, out_path, api_key=None, limit=None, opene
             if not match_id or not home_id or not away_id or home_id == away_id:
                 invalid_rows += 1
                 continue
-            try:
-                xg = match_team_xg(match_id, api_key, opener)
-            except (ValueError, OSError):
+            entry = None if refresh_stats else _cached_xg(cache["entries"].get(str(match_id)))
+            if entry is not None:
+                _STATS_CACHE_HIT_COUNT += 1
+                status, home_xg, away_xg = entry
+            elif offline:
+                # Offline: never hit the stats endpoint; a cache miss is just missing.
+                stats_missing_offline += 1
                 missing_xg += 1
                 continue
-            home_xg = xg.get("home_xg")
-            away_xg = xg.get("away_xg")
+            else:
+                _STATS_FETCH_COUNT += 1
+                try:
+                    xg = match_team_xg(match_id, api_key, opener)
+                    home_xg = xg.get("home_xg")
+                    away_xg = xg.get("away_xg")
+                    status = "ok" if home_xg is not None and away_xg is not None else "no_xg"
+                except (ValueError, OSError):
+                    home_xg = away_xg = None
+                    status = "invalid"
+                # Persist each match immediately so a later crash keeps this row.
+                cache["entries"][str(match_id)] = {
+                    "fetched_at": datetime.now(timezone.utc).isoformat(),
+                    "home_xg": home_xg,
+                    "away_xg": away_xg,
+                    "status": status,
+                }
+                _save_stats_cache(cache_path, cache)
             if home_xg is None or away_xg is None:
                 missing_xg += 1
                 continue
             with_xg += 1
+            # Both xG values are finite/non-negative and both team ids are
+            # present and distinct (checked above), so this is a valid record.
+            row = {
+                "league_id": league_id,
+                "match_id": str(match_id),
+                "kickoff_utc": match.get("time_utc"),
+                "home_id": home_id,
+                "home_name": home.get("name"),
+                "away_id": away_id,
+                "away_name": away.get("name"),
+                "home_xg": home_xg,
+                "away_xg": away_xg,
+                "fetched_at": cache["entries"].get(str(match_id), {}).get("fetched_at"),
+            }
+            if evidence_out:
+                # Append as we go so a kill mid-run keeps finished matches; the
+                # final pass below rewrites the whole file in kickoff order.
+                row_id = str(match_id)
+                merged_evidence[row_id] = row
+                if row_id not in evidence_seen:
+                    with open(evidence_out, "a", encoding="utf-8") as handle:
+                        handle.write(
+                            json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n"
+                        )
+                    evidence_seen.add(row_id)
             home_team = teams.setdefault(
                 (league_id, home_id), _new_team(league_id, home_id, home.get("name"))
             )
@@ -343,6 +535,16 @@ def build_strength(league_ids, season, out_path, api_key=None, limit=None, opene
         )
         raise SystemExit(3)
 
+    evidence_total = 0
+    if evidence_out:
+        ordered = sorted(merged_evidence.values(), key=_evidence_sort_key)
+        _atomic_write_text(
+            evidence_out,
+            "".join(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n"
+                    for row in ordered),
+        )
+        evidence_total = len(ordered)
+
     team_rows = [_round_row(row) for row in teams.values()]
     team_rows.sort(
         key=lambda row: (-(row["xg_for_per_match"] or 0.0), row["league_id"], row["name"])
@@ -352,6 +554,8 @@ def build_strength(league_ids, season, out_path, api_key=None, limit=None, opene
             "season": season,
             "generated_at": datetime.now(timezone.utc).isoformat(),
             "leagues": leagues_meta,
+            "evidence_rows": evidence_total,
+            "stats_missing_offline": stats_missing_offline,
         },
         "teams": team_rows,
     }
@@ -366,14 +570,28 @@ def _cmd_build(args):
     league_ids = [item.strip() for item in args.leagues.split(",") if item.strip()]
     api_key = load_api_key()
     start = _REQUEST_COUNT
+    cache_hit_start = _STATS_CACHE_HIT_COUNT
+    fetched_start = _STATS_FETCH_COUNT
+    league_hit_start = _LEAGUE_CACHE_HIT_COUNT
+    league_fetched_start = _LEAGUE_FETCH_COUNT
     document = build_strength(
         league_ids, args.season, args.out, api_key,
-        limit=args.limit, opener=None,
+        limit=args.limit, opener=None, refresh_stats=args.refresh_stats,
+        evidence_out=args.evidence_out, max_age_minutes=args.max_age_minutes,
+        refresh_leagues=args.refresh_leagues, offline=args.offline,
     )
     total_requests = _REQUEST_COUNT - start
+    cache_hits = _STATS_CACHE_HIT_COUNT - cache_hit_start
+    fetched = _STATS_FETCH_COUNT - fetched_start
+    league_hits = _LEAGUE_CACHE_HIT_COUNT - league_hit_start
+    league_fetched = _LEAGUE_FETCH_COUNT - league_fetched_start
     quota = _LAST_QUOTA
     print(f"season={args.season} leagues={len(league_ids)} out={args.out} "
           f"requests={total_requests} teams={len(document['teams'])} "
+          f"league_cache_hit={league_hits} league_fetched={league_fetched} "
+          f"stats_cache_hit={cache_hits} stats_fetched={fetched} "
+          f"stats_missing_offline={document['meta'].get('stats_missing_offline', 0)} "
+          f"evidence_rows={document['meta'].get('evidence_rows', 0)} "
           f"quota_remaining={quota.get('quota_remaining')} "
           f"quota_limit={quota.get('quota_limit')}")
     for league_id, meta in document["meta"]["leagues"].items():
@@ -443,8 +661,18 @@ def parse_args(argv=None):
     build.add_argument("--season", default="2026/2027")
     build.add_argument("--leagues", required=True, help="comma separated league ids")
     build.add_argument("--out", default="work/xg_team_strength.json")
+    build.add_argument("--evidence-out", default="work/xg_match_evidence.jsonl",
+                       help="per-match xG evidence JSONL (deduped by match_id)")
     build.add_argument("--limit", type=int, default=None,
                        help="cap finished matches per league (smoke tests)")
+    build.add_argument("--refresh-stats", action="store_true",
+                       help="ignore the per-match stats cache and refetch every match")
+    build.add_argument("--max-age-minutes", type=int, default=360,
+                       help="reuse a cached league schedule list within this age")
+    build.add_argument("--refresh-leagues", action="store_true",
+                       help="ignore the league schedule cache and refetch every league")
+    build.add_argument("--offline", action="store_true",
+                       help="send no stats requests; use only cached per-match xG")
     build.set_defaults(func=_cmd_build)
 
     status = subparsers.add_parser("status", help="print a day's not_started matches per league")
