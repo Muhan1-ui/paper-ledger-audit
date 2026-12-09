@@ -77,3 +77,9 @@ work/reviews/*.log
 work/logs/*.log
 # 同步任务导出包（work/logs 下）
 work/logs/*task-backup-*.xml
+# PitchAPI 球队 xG 强度表产物
+work/xg_team_strength.json
+# 赛程身份对齐产物
+work/pitchapi_identity.json
+# 联赛池缓存（30 分钟 TTL 的运行时产物）
+work/pitchapi_pool_cache.json
