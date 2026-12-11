@@ -11,12 +11,16 @@ INFORMATION BOUNDARY (must be preserved by any future change):
    records and only the fields ``match_id``, ``content_hash``, ``kickoff_at``,
    ``match_context``, ``outcomes``, ``fixed_prizes`` and ``model``. ``model`` is
    read solely to tag a bet's ``probability_source`` provenance; it never
-   affects which outcome is selected. It must never look at ``settlement`` /
-   ``settlement_invalidation`` records, otherwise the choice of bet would be
-   contaminated by the known result.
-2. Settlement records are read only in the P&L stage
-   (``settle_bets`` / ``report``) to decide whether an already frozen paper bet
-   won or lost. They never influence which bet was generated.
+   affects which outcome is selected. It may also read the frozen
+   ``all_market_snapshot`` ``markets`` tables (pre-kickoff price/probability
+   data, which carry no result) to build the parallel HHAD bet. It must never
+   look at ``settlement`` / ``settlement_invalidation`` / ``all_market_settlement``
+   records, otherwise the choice of bet would be contaminated by the known
+   result.
+2. Settlement records (``settlement`` and ``all_market_settlement``) are read
+   only in the P&L stage (``settle_bets`` / ``report``) to decide whether an
+   already frozen paper bet won or lost. They never influence which bet was
+   generated.
 3. ``odds_capture`` records are read only by ``_attach_clv`` to measure how the
    market moved after a bet was frozen. They never influence selection, stake,
    threshold, or settlement.
@@ -31,6 +35,7 @@ import argparse
 import json
 import math
 import os
+import random
 import tempfile
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
@@ -50,6 +55,36 @@ DEFAULT_THRESHOLD = 0.0
 DEFAULT_OUTCOMES = ("home_win", "draw", "away_win")
 PROBABILITY_PLACES = Decimal("0.0000000001")  # 10 decimal places
 MONEY_PLACES = Decimal("0.01")
+
+# Markets proven negative by the 139-fixture backtest are banned outright: no
+# paper bet is ever generated for them, even on a fixture that happens to show a
+# positive EV by chance. Keyed by the snapshot market code; the value is the
+# reason printed on every skip so the ban stays visible in the run log.
+BANNED_MARKETS = {
+    "ttg": "回测 ROI −59.1%，95%区间 [−91.3%,−19.9%] 全负（2026-12-11 market_edge_audit）"
+}
+
+# The extra market run in parallel with SPF. A fixture may hold at most one SPF
+# bet and one HHAD bet; the report aggregates them back to one observation per
+# match so they are never counted as independent samples.
+PARALLEL_MARKET = "hhad"
+
+# Master switch for the parallel HHAD market. Off by default: the Codex review
+# found that backfilling HHAD onto already-played fixtures pollutes the
+# historical sample, and the snapshot→prediction hash chain still needs fixing.
+# Re-enable only after both are fixed.
+ENABLE_PARALLEL_MARKET = False
+
+# The same paper bet is re-recorded once per threshold strategy, so the raw
+# bet file lists many bet_id values 2-3 times. ROI computed on raw records
+# therefore overstates the edge; the by-bet and by-match views are the honest
+# ones. This line is printed first in every report.
+CALIBER_WARNING = (
+    "口径提示：同一注单可能被多策略重复计入；"
+    "按记录口径会高估 ROI，请以「按注单」与「按场」为准。"
+)
+ROI_BOOTSTRAP_RESAMPLES = 20000
+ROI_BOOTSTRAP_SEED = 20261211
 
 # Prediction fields read during bet generation. ``model`` is provenance only:
 # it is used to label ``probability_source`` and never enters bet selection.
@@ -393,11 +428,122 @@ def _select_bet(
     return bet, None
 
 
+def _snapshot_index(ledger_path: str | os.PathLike[str]) -> dict[tuple[str, str], dict[str, Any]]:
+    """Map ``(match_id, kickoff_at)`` -> one frozen ``all_market_snapshot``.
+
+    Only frozen snapshots are used (pre-kickoff price/probability evidence, no
+    result). Several snapshots can share a fixture, so the lowest ``content_hash``
+    wins to keep generation deterministic and reproducible.
+    """
+    index: dict[tuple[str, str], dict[str, Any]] = {}
+    for record in _read_jsonl(ledger_path):
+        if record.get("record_type") != "all_market_snapshot":
+            continue
+        if record.get("status") != "frozen":
+            continue
+        identity = _match_identity(record)
+        if identity is None:
+            continue
+        current = index.get(identity)
+        if current is None or str(record.get("content_hash") or "") < str(
+            current.get("content_hash") or ""
+        ):
+            index[identity] = record
+    return index
+
+
+def _select_market_bet(
+    market: str,
+    snapshot: Mapping[str, Any],
+    threshold: Decimal,
+    stake: float,
+    *,
+    content_hash: str | None = None,
+    context: Mapping[str, Any] | None = None,
+    probability_source: str = UNKNOWN_SOURCE,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Pick at most one outcome for one snapshot market; return (bet, reason).
+
+    EV = p * official_fixed_prize - 1 per option is maximised and taken only when
+    it exceeds ``threshold``. A banned market (``BANNED_MARKETS``) is rejected
+    before any EV work, so a negative-edge market can never place a paper bet
+    even when a fixture shows a positive EV by chance.
+
+    ``content_hash``/``context``/``probability_source`` describe the originating
+    proposal and are supplied by the caller so the bet keeps the same provenance
+    as the SPF bet of the same fixture.
+    """
+    if market in BANNED_MARKETS:
+        print(f"跳过玩法 {market}: {BANNED_MARKETS[market]}")
+        return None, "banned_market"
+
+    markets = snapshot.get("markets")
+    if not isinstance(markets, Mapping):
+        return None, "missing_markets"
+    market_data = markets.get(market)
+    if not isinstance(market_data, Mapping):
+        return None, "missing_market"
+    probs_raw = market_data.get("probabilities")
+    prizes_raw = market_data.get("official_fixed_prizes")
+    if not isinstance(probs_raw, Mapping) or not isinstance(prizes_raw, Mapping):
+        return None, "missing_probabilities_or_prizes"
+
+    probabilities: dict[str, Decimal] = {}
+    odds: dict[str, str] = {}
+    for label in DEFAULT_OUTCOMES:
+        try:
+            probability = _decimal(probs_raw.get(label))
+            price = _decimal(prizes_raw.get(label))
+        except Exception:
+            return None, "malformed_probability_or_prize"
+        if probability < 0:
+            return None, "negative_probability"
+        if price <= 0:
+            return None, "non_positive_prize"
+        probabilities[label] = probability
+        odds[label] = str(prizes_raw.get(label))
+
+    ev = {
+        label: probabilities[label] * _decimal(odds[label]) - Decimal(1)
+        for label in DEFAULT_OUTCOMES
+    }
+    best_label = max(DEFAULT_OUTCOMES, key=lambda label: ev[label])
+    if ev[best_label] <= threshold:
+        return None, "ev_not_above_threshold"
+
+    prediction_hash = content_hash or snapshot.get("prediction_hash")
+    if not prediction_hash:
+        return None, "missing_prediction_hash"
+    context = context if isinstance(context, Mapping) else {}
+
+    bet = {
+        "bet_id": f"{str(prediction_hash)[:16]}_{market}_{best_label}",
+        "content_hash": str(prediction_hash),
+        "snapshot_hash": snapshot.get("content_hash"),
+        "market": market,
+        "match_id": snapshot.get("match_id"),
+        "kickoff_at": snapshot.get("kickoff_at"),
+        "home_team": context.get("home_team"),
+        "away_team": context.get("away_team"),
+        "competition": context.get("competition"),
+        "label": best_label,
+        "odds": odds[best_label],
+        "stake": stake,
+        "model_probability": _prob_text(probabilities[best_label]),
+        "ev": _amount4_text(ev[best_label]),
+        "threshold": float(threshold),
+        "strategy": f"{_strategy_name(threshold)}_{market}",
+        "probability_source": probability_source,
+    }
+    return bet, None
+
+
 def generate_bets(
     ledger_path: str | os.PathLike[str] = DEFAULT_LEDGER,
     out_path: str | os.PathLike[str] = DEFAULT_OUT,
     threshold: float = DEFAULT_THRESHOLD,
     stake: float = 10.0,
+    stats: dict[str, int] | None = None,
 ) -> list[dict[str, Any]]:
     """Append new paper bets whose best expected value exceeds ``threshold``.
 
@@ -405,10 +551,23 @@ def generate_bets(
 
     1. Match level: only the lowest-``content_hash`` prediction per
        ``(match_id, kickoff_at)`` may produce a bet, so one fixture never
-       yields two paper bets.
+       yields two paper bets of the same market.
     2. Idempotency: a bet already present in ``out_path`` with the same
        ``(content_hash, label, strategy)`` is skipped, so repeated runs never
        double-count.
+
+    HHAD runs in parallel with SPF, but only for the fixtures whose SPF bet is
+    created in *this same call*. That is exactly the "newly frozen, not yet
+    bet" set: a historical fixture never re-yields an SPF bet (selection is
+    deterministic on its frozen data), so it can never pick up a late HHAD bet.
+    This is what keeps past samples intact -- backfilling HHAD onto an already
+    settled fixture would silently rewrite the historical record.
+
+    HHAD generation is additionally gated twice: the master switch
+    ``ENABLE_PARALLEL_MARKET`` (off by default) and a kickoff check -- a fixture
+    whose kickoff is not strictly in the future is skipped and counted in
+    ``stats['skipped_started']``. ``stats`` is an optional output dict; when
+    supplied, ``skipped_started`` is written into it.
 
     Returns only the records appended by this call.
     """
@@ -418,7 +577,8 @@ def generate_bets(
 
     existing = {_bet_key(record) for record in _read_jsonl(out_path)}
     new_bets: list[dict[str, Any]] = []
-    # boundary: predictions only, then one record per match.
+    new_spf_bets: list[dict[str, Any]] = []
+    # boundary: frozen predictions only, then one record per match.
     for record in _dedupe_by_match(_selection_records(ledger_path)):
         bet, _reason = _select_bet(record, threshold_dec, stake)
         if bet is None:
@@ -428,7 +588,44 @@ def generate_bets(
             continue
         existing.add(key)
         new_bets.append(bet)
+        new_spf_bets.append(bet)
 
+    # HHAD piggybacks on this run's freshly created SPF bets (see docstring).
+    skipped_started = 0
+    if not ENABLE_PARALLEL_MARKET:
+        print("跳过让球(hhad)：策略默认关闭（ENABLE_PARALLEL_MARKET=False）")
+    else:
+        now = datetime.now(timezone.utc)
+        snapshots = _snapshot_index(ledger_path)
+        for spf_bet in new_spf_bets:
+            # 只允许对尚未开赛的场次生成 hhad；已开赛/已结算一律跳过。
+            kickoff = _parse_captured_at(spf_bet.get("kickoff_at"))
+            if kickoff is None or kickoff <= now:
+                skipped_started += 1
+                continue
+            identity = (str(spf_bet.get("match_id")), str(spf_bet.get("kickoff_at")))
+            snapshot = snapshots.get(identity)
+            if snapshot is None:
+                continue
+            market_bet, _reason = _select_market_bet(
+                PARALLEL_MARKET,
+                snapshot,
+                threshold_dec,
+                stake,
+                content_hash=spf_bet.get("content_hash"),
+                context=spf_bet,
+                probability_source=str(spf_bet.get("probability_source") or UNKNOWN_SOURCE),
+            )
+            if market_bet is None:
+                continue
+            key = _bet_key(market_bet)
+            if key in existing:
+                continue
+            existing.add(key)
+            new_bets.append(market_bet)
+
+    if stats is not None:
+        stats["skipped_started"] = skipped_started
     _append_jsonl(out_path, new_bets)
     return new_bets
 
@@ -470,6 +667,36 @@ def _settlement_map(ledger_path: str | os.PathLike[str]) -> dict[str, str]:
     return outcome_by_prediction
 
 
+def _market_settlement_map(
+    ledger_path: str | os.PathLike[str], market: str
+) -> dict[str, str]:
+    """Map snapshot_hash -> actual_option for one non-SPF market (e.g. HHAD).
+
+    Non-SPF results live in ``all_market_settlement.markets[market]`` and link
+    to the frozen snapshot by ``snapshot_hash`` (not by prediction hash). Read
+    only in the P&L stage, exactly like ``_settlement_map``. Only ``settled``
+    records count.
+    """
+    result: dict[str, str] = {}
+    for record in _read_jsonl(ledger_path):
+        if record.get("record_type") != "all_market_settlement":
+            continue
+        if record.get("status") not in (None, "settled"):
+            continue
+        snapshot_hash = record.get("snapshot_hash")
+        markets = record.get("markets")
+        if not snapshot_hash or not isinstance(markets, Mapping):
+            continue
+        data = markets.get(market)
+        if not isinstance(data, Mapping):
+            continue
+        actual = data.get("actual_option")
+        if actual is None:
+            continue
+        result[str(snapshot_hash)] = str(actual)
+    return result
+
+
 def settle_bets(
     ledger_path: str | os.PathLike[str] = DEFAULT_LEDGER,
     out_path: str | os.PathLike[str] = DEFAULT_OUT,
@@ -484,17 +711,31 @@ def settle_bets(
     if not bets:
         return 0
     outcomes = _settlement_map(ledger_path)  # boundary: settlement stage only
+    market_outcomes: dict[str, dict[str, str]] = {}  # lazy per non-SPF market
 
     settled_at = datetime.now(timezone.utc).isoformat()
     updated = 0
     for bet in bets:
         if bet.get("settled_at"):
             continue
-        prediction_hash = bet.get("content_hash")
-        if prediction_hash is None or str(prediction_hash) not in outcomes:
-            continue
+        market = bet.get("market")
+        if market and market != "spf":
+            if market not in market_outcomes:
+                market_outcomes[market] = _market_settlement_map(ledger_path, market)
+            snapshot_hash = bet.get("snapshot_hash")
+            actual_outcome = (
+                market_outcomes[market].get(str(snapshot_hash))
+                if snapshot_hash is not None
+                else None
+            )
+            if actual_outcome is None:
+                continue
+        else:
+            prediction_hash = bet.get("content_hash")
+            if prediction_hash is None or str(prediction_hash) not in outcomes:
+                continue
+            actual_outcome = outcomes[str(prediction_hash)]
 
-        actual_outcome = outcomes[str(prediction_hash)]
         won = actual_outcome == bet.get("label")
         stake = _decimal(bet["stake"])
         if won:
@@ -817,6 +1058,228 @@ def _strategy_heading(strategy: str, current_strategy: str) -> str:
     return f"[历史对照 {strategy} — 已停用，仅作对比]"
 
 
+def _dedupe_by_bet_id(
+    records: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Keep one record per ``bet_id``; earliest ``settled_at`` wins.
+
+    The same bet is written once per threshold strategy, so the raw file can
+    list a ``bet_id`` 2-3 times. Collapsing by ``bet_id`` removes only the
+    strategy duplicate, not the bet. Records with no ``bet_id`` cannot be
+    matched and are kept as separate units. A missing ``settled_at`` sorts
+    last, so a record that has one is preferred; when all are missing the
+    first in file order survives. Survivors keep their original file order.
+    """
+    best: dict[str, tuple[tuple[int, str], int, dict[str, Any]]] = {}
+    for order, record in enumerate(records):
+        raw_id = record.get("bet_id")
+        key = str(raw_id) if raw_id is not None else f"\x00no-id-{order}"
+        settled = record.get("settled_at")
+        rank = (0, str(settled)) if settled else (1, "")
+        current = best.get(key)
+        if current is None or rank < current[0]:
+            best[key] = (rank, order, dict(record))
+    return [item[2] for item in sorted(best.values(), key=lambda item: item[1])]
+
+
+def _roi_text(value: Decimal | None) -> str:
+    """Signed ROI, e.g. ``+9.92%``; ``n/a`` when undefined."""
+    if value is None:
+        return "n/a"
+    return format(value * 100, "+.2f") + "%"
+
+
+def _rate_text(value: Decimal | None) -> str:
+    if value is None:
+        return "n/a"
+    return format(value * 100, ".2f") + "%"
+
+
+def _bootstrap_roi(
+    observations: Sequence[tuple[Decimal, Decimal]],
+    resamples: int = ROI_BOOTSTRAP_RESAMPLES,
+    seed: int = ROI_BOOTSTRAP_SEED,
+) -> tuple[Decimal | None, Decimal | None, Decimal | None]:
+    """ROI = Σpnl/Σstake with a 95% percentile interval.
+
+    ``observations`` are ``(stake, pnl)`` pairs, one per unit of observation
+    (a record, a bet_id, or a whole match). The unit is resampled with
+    replacement ``resamples`` times under a fixed ``seed`` so two calls on the
+    same input return identical numbers. Float math is used inside the loop
+    only; the exact Decimal ratio is returned as the point estimate.
+    """
+    stakes = [float(stake) for stake, _ in observations]
+    pnls = [float(pnl) for _, pnl in observations]
+    total_stake = sum(stakes)
+    if not observations or total_stake == 0:
+        return None, None, None
+    point = Decimal(str(sum(pnls) / total_stake))
+
+    count = len(observations)
+    rng = random.Random(seed)
+    samples: list[float] = []
+    for _ in range(resamples):
+        sample_stake = 0.0
+        sample_pnl = 0.0
+        for _ in range(count):
+            index = rng.randrange(count)
+            sample_stake += stakes[index]
+            sample_pnl += pnls[index]
+        if sample_stake > 0:
+            samples.append(sample_pnl / sample_stake)
+    if not samples:
+        return point, None, None
+    samples.sort()
+    low = Decimal(str(samples[int(0.025 * len(samples))]))
+    high = Decimal(str(samples[min(len(samples) - 1, int(0.975 * len(samples)))]))
+    return point, low, high
+
+
+def _caliber_metrics(bets: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Three ROI calibers over one set of bets (pending bets are ignored).
+
+    Returns ``record``, ``bet`` and ``match`` views plus the shared counts.
+    ``record`` uses every settled record (duplicates included, kept only for
+    comparison); ``bet`` dedupes by ``bet_id``; ``match`` merges the deduped
+    bets of one ``(match_id, kickoff_at)`` into a single Σpnl/Σstake unit.
+    """
+    settled = [bet for bet in bets if _is_settled(bet)]
+    deduped = _dedupe_by_bet_id(settled)
+
+    groups: dict[tuple[str, str], list[Mapping[str, Any]]] = {}
+    for bet in deduped:
+        key = (str(bet.get("match_id")), str(bet.get("kickoff_at")))
+        groups.setdefault(key, []).append(bet)
+
+    def pairs(rows: Sequence[Mapping[str, Any]]) -> list[tuple[Decimal, Decimal]]:
+        return [(_decimal(row["stake"]), _decimal(row["pnl"])) for row in rows]
+
+    def win_rate(rows: Sequence[Mapping[str, Any]]) -> Decimal | None:
+        if not rows:
+            return None
+        wins = sum(1 for row in rows if row.get("won") is True)
+        return Decimal(wins) / Decimal(len(rows))
+
+    match_observations = [
+        (
+            sum((_decimal(row["stake"]) for row in rows), Decimal(0)),
+            sum((_decimal(row["pnl"]) for row in rows), Decimal(0)),
+        )
+        for rows in groups.values()
+    ]
+    profitable_matches = sum(
+        1
+        for rows in groups.values()
+        if sum((_decimal(row["pnl"]) for row in rows), Decimal(0)) > 0
+    )
+
+    def summary(observations, hit_rate):
+        point, low, high = _bootstrap_roi(observations)
+        return {
+            "roi": point,
+            "roi_low": low,
+            "roi_high": high,
+            "n": len(observations),
+            "hit_rate": hit_rate,
+        }
+
+    match_hit = (
+        Decimal(profitable_matches) / Decimal(len(groups)) if groups else None
+    )
+    return {
+        "record": summary(pairs(settled), win_rate(settled)),
+        "bet": summary(pairs(deduped), win_rate(deduped)),
+        "match": summary(match_observations, match_hit),
+        "n_bet_id": len(deduped),
+        "n_matches": len(groups),
+        "n_record": len(settled),
+    }
+
+
+def _market_breakdown(bets: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """By-market ROI using the by-bet caliber (``bet_id`` dedupe).
+
+    SPF and HHAD bets sit on the same fixtures, so they are shown apart and
+    never summed into one independent sample. A bet with no ``market`` field is
+    treated as ``spf`` (historical SPF bets predate the field).
+    """
+    settled = [bet for bet in bets if _is_settled(bet)]
+    deduped = _dedupe_by_bet_id(settled)
+
+    groups: dict[str, list[Mapping[str, Any]]] = {}
+    for bet in deduped:
+        market = str(bet.get("market") or "spf")
+        groups.setdefault(market, []).append(bet)
+
+    rows: list[dict[str, Any]] = []
+    for market in sorted(groups):
+        rows_in = groups[market]
+        observations = [(_decimal(row["stake"]), _decimal(row["pnl"])) for row in rows_in]
+        point, low, high = _bootstrap_roi(observations)
+        wins = sum(1 for row in rows_in if row.get("won") is True)
+        hit_rate = Decimal(wins) / Decimal(len(rows_in)) if rows_in else None
+        matches = {(str(row.get("match_id")), str(row.get("kickoff_at"))) for row in rows_in}
+        rows.append(
+            {
+                "market": market,
+                "n": len(rows_in),
+                "hit_rate": hit_rate,
+                "roi": point,
+                "roi_low": low,
+                "roi_high": high,
+                "n_matches": len(matches),
+            }
+        )
+    return rows
+
+
+def _print_by_market(bets: Sequence[Mapping[str, Any]]) -> None:
+    print("== 按玩法拆分（spf 与 hhad 同场并存，不可相加当独立样本）==")
+    rows = _market_breakdown(bets)
+    if not rows:
+        print("  无已结算注单")
+        return
+    print("  玩法       注数   命中率    ROI     95%区间            场数")
+    for row in rows:
+        interval = f"[{_roi_text(row['roi_low'])},{_roi_text(row['roi_high'])}]"
+        note = "  样本不足" if row["n"] < 20 else ""
+        print(
+            f"  {row['market']:<10}"
+            f"{row['n']:>4}   "
+            f"{_rate_text(row['hit_rate']):>7}   "
+            f"{_roi_text(row['roi']):>8}   "
+            f"{interval:<20}"
+            f"{row['n_matches']:>4}"
+            f"{note}"
+        )
+
+
+def _print_calibers(bets: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Print the three ROI calibers side by side; return the metrics dict."""
+    metrics = _caliber_metrics(bets)
+    nb = metrics["n_bet_id"]
+    nm = metrics["n_matches"]
+    print(
+        "== 收益口径对照（95% 自助区间·按场重抽样 "
+        f"{ROI_BOOTSTRAP_RESAMPLES} 次·seed={ROI_BOOTSTRAP_SEED}）=="
+    )
+    labels = (
+        ("record", "按记录（含重复策略记录，仅供对比）"),
+        ("bet", "按注单（bet_id 去重，默认主口径）"),
+        ("match", "按场（match_id+kickoff_at 聚合，一场一观测）"),
+    )
+    for key, label in labels:
+        view = metrics[key]
+        print(f"  {label}:")
+        print(
+            f"    ROI 点估计 {_roi_text(view['roi'])} "
+            f"95%区间 [{_roi_text(view['roi_low'])}, {_roi_text(view['roi_high'])}] "
+            f"n={view['n']} 命中率 {_rate_text(view['hit_rate'])}"
+        )
+        print(f"    注单数 {nb}  场数 {nm}")
+    return metrics
+
+
 def report(
     ledger_path: str | os.PathLike[str] = DEFAULT_LEDGER,
     out_path: str | os.PathLike[str] = DEFAULT_OUT,
@@ -845,6 +1308,7 @@ def report(
     current_strategy = _strategy_name(current_threshold)
     ordered = _ordered_strategies(by_strategy, current_strategy)
 
+    print(CALIBER_WARNING)
     print("== 纸面注单盈亏报告（paper-only，不构成任何购买建议）==")
     print(f"注单文件: {out_path}")
     print(
@@ -861,6 +1325,11 @@ def report(
         print(f"概率来源: {parts}")
     if current_strategy not in by_strategy:
         print(f"当前策略 {current_strategy}: 暂无注单")
+    print()
+
+    _print_calibers(bets)
+    print()
+    _print_by_market(bets)
     print()
 
     all_stats: list[dict[str, Any]] = []
