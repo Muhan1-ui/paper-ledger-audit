@@ -209,11 +209,18 @@ def _strategy_name(threshold: float | str | Decimal) -> str:
     return f"ev_gt_{_threshold_label(threshold)}"
 
 
-def _bet_key(bet: Mapping[str, Any]) -> tuple[str, str, str]:
+def _account_key(bet: Mapping[str, Any]) -> tuple[str, str, str, str]:
+    """One accounting unit: a match's market/label may be booked only once.
+
+    Keyed on ``(match_id, kickoff_at, market, label)`` so the same bet offered
+    by two threshold strategies collapses to the earliest written record. Bets
+    without a ``market`` field are SPF (historical records predate the field).
+    """
     return (
-        str(bet.get("content_hash", "")),
+        str(bet.get("match_id", "")),
+        str(bet.get("kickoff_at", "")),
+        str(bet.get("market") or "spf"),
         str(bet.get("label", "")),
-        str(bet.get("strategy", "")),
     )
 
 
@@ -552,9 +559,12 @@ def generate_bets(
     1. Match level: only the lowest-``content_hash`` prediction per
        ``(match_id, kickoff_at)`` may produce a bet, so one fixture never
        yields two paper bets of the same market.
-    2. Idempotency: a bet already present in ``out_path`` with the same
-       ``(content_hash, label, strategy)`` is skipped, so repeated runs never
-       double-count.
+    2. Write-layer accounting: a bet whose ``(match_id, kickoff_at, market,
+       label)`` is already present in ``out_path`` is skipped and counted in
+       ``stats['skipped_cross_strategy']``. This collapses the same bet offered
+       by several threshold strategies to the earliest written record, so one
+       match cannot be booked twice under different strategies. (The report
+       layer keeps its own ``bet_id`` de-duplication on top of this.)
 
     HHAD runs in parallel with SPF, but only for the fixtures whose SPF bet is
     created in *this same call*. That is exactly the "newly frozen, not yet
@@ -575,7 +585,8 @@ def generate_bets(
         raise ValueError("stake must be positive")
     threshold_dec = _decimal(threshold)
 
-    existing = {_bet_key(record) for record in _read_jsonl(out_path)}
+    existing = {_account_key(record) for record in _read_jsonl(out_path)}
+    skipped_cross_strategy = 0
     new_bets: list[dict[str, Any]] = []
     new_spf_bets: list[dict[str, Any]] = []
     # boundary: frozen predictions only, then one record per match.
@@ -583,8 +594,11 @@ def generate_bets(
         bet, _reason = _select_bet(record, threshold_dec, stake)
         if bet is None:
             continue
-        key = _bet_key(bet)
+        key = _account_key(bet)
         if key in existing:
+            # Same match/market/label already booked (possibly by another
+            # threshold strategy): keep the earliest, skip this one.
+            skipped_cross_strategy += 1
             continue
         existing.add(key)
         new_bets.append(bet)
@@ -618,14 +632,21 @@ def generate_bets(
             )
             if market_bet is None:
                 continue
-            key = _bet_key(market_bet)
+            key = _account_key(market_bet)
             if key in existing:
+                skipped_cross_strategy += 1
                 continue
             existing.add(key)
             new_bets.append(market_bet)
 
     if stats is not None:
         stats["skipped_started"] = skipped_started
+        stats["skipped_cross_strategy"] = skipped_cross_strategy
+    if skipped_cross_strategy:
+        print(
+            f"跳过重复入账: {skipped_cross_strategy} 条"
+            "（同场次×玩法×选项已存在，保留最早一条）"
+        )
     _append_jsonl(out_path, new_bets)
     return new_bets
 
@@ -697,21 +718,50 @@ def _market_settlement_map(
     return result
 
 
+def _snapshot_by_hash(ledger_path: str | os.PathLike[str]) -> dict[str, dict[str, Any]]:
+    """Map ``all_market_snapshot.content_hash`` -> snapshot, only when unique.
+
+    A hash carried by more than one snapshot is ambiguous and dropped, so the
+    caller treats it as "no unique snapshot" rather than guessing one. Read
+    only in the P&L stage.
+    """
+    buckets: dict[str, list[dict[str, Any]]] = {}
+    for record in _read_jsonl(ledger_path):
+        if record.get("record_type") != "all_market_snapshot":
+            continue
+        content_hash = record.get("content_hash")
+        if not content_hash:
+            continue
+        buckets.setdefault(str(content_hash), []).append(record)
+    return {key: rows[0] for key, rows in buckets.items() if len(rows) == 1}
+
+
 def settle_bets(
     ledger_path: str | os.PathLike[str] = DEFAULT_LEDGER,
     out_path: str | os.PathLike[str] = DEFAULT_OUT,
+    stats: dict[str, int] | None = None,
 ) -> int:
     """Fill P&L for settled paper bets; leave unsettled bets pending.
 
     Returns the number of bets updated. Existing records are never rewritten
     with a different settlement; a bet that already has ``settled_at`` is
     skipped.
+
+    Non-SPF (e.g. HHAD) bets settle through the full evidence chain:
+    ``all_market_settlement.snapshot_hash`` -> ``all_market_snapshot`` ->
+    ``snapshot.prediction_hash`` -> the bet's ``content_hash``. If the bet's
+    ``snapshot_hash`` does not resolve to a unique snapshot, or that snapshot's
+    ``prediction_hash`` differs from the bet's ``content_hash``, the bet is
+    skipped and counted in ``stats['unresolved_snapshot']`` -- never guessed,
+    never settled.
     """
     bets = _read_jsonl(out_path)
     if not bets:
         return 0
     outcomes = _settlement_map(ledger_path)  # boundary: settlement stage only
+    snapshots = _snapshot_by_hash(ledger_path)
     market_outcomes: dict[str, dict[str, str]] = {}  # lazy per non-SPF market
+    unresolved_snapshot = 0
 
     settled_at = datetime.now(timezone.utc).isoformat()
     updated = 0
@@ -720,14 +770,21 @@ def settle_bets(
             continue
         market = bet.get("market")
         if market and market != "spf":
+            snapshot_hash = bet.get("snapshot_hash")
+            snapshot = (
+                snapshots.get(str(snapshot_hash)) if snapshot_hash is not None else None
+            )
+            prediction_hash = snapshot.get("prediction_hash") if snapshot is not None else None
+            if (
+                snapshot is None
+                or not prediction_hash
+                or str(prediction_hash) != str(bet.get("content_hash") or "")
+            ):
+                unresolved_snapshot += 1
+                continue
             if market not in market_outcomes:
                 market_outcomes[market] = _market_settlement_map(ledger_path, market)
-            snapshot_hash = bet.get("snapshot_hash")
-            actual_outcome = (
-                market_outcomes[market].get(str(snapshot_hash))
-                if snapshot_hash is not None
-                else None
-            )
+            actual_outcome = market_outcomes[market].get(str(snapshot_hash))
             if actual_outcome is None:
                 continue
         else:
@@ -749,6 +806,8 @@ def settle_bets(
         bet["won"] = won
         updated += 1
 
+    if stats is not None:
+        stats["unresolved_snapshot"] = unresolved_snapshot
     if updated:
         _write_jsonl_atomic(out_path, bets)
     return updated
@@ -1598,9 +1657,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         strategy = _strategy_name(args.threshold)
         if not args.no_report:
             print(f"生成注单[{strategy}]: 新增 {len(new_bets)} 注（幂等，已存在则跳过）")
-        updated = settle_bets(args.ledger, args.out)
+        updated = settle_bets(args.ledger, args.out, stats=settle_stats)
         if not args.no_report:
             print(f"结算注单: 更新 {updated} 注")
+            if settle_stats.get("unresolved_snapshot"):
+                print(
+                    f"跳过无法核对的快照: {settle_stats['unresolved_snapshot']} 注"
+                    "（snapshot_hash 不唯一或 prediction_hash 与 content_hash 不一致）"
+                )
             print()
 
     if args.no_report:
